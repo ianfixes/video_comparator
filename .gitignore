@@ -84,3 +84,9 @@ coverage.xml
 
 # User-specific stuff
 *.local
+
+# Generated decode reference PNGs (see tests/test_reference_frames_ffmpeg.py)
+tests/sample_data/reference_frames/
+
+# VC_PLAY_PERF failure dumps (see tests/manual_suite/play_perf.py)
+tests/play_perf_reports/

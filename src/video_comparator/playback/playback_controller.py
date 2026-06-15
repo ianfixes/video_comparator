@@ -1,25 +1,46 @@
-"""Playback and stepping controller.
+"""Playback and stepping controller (L2).
 
-Responsibilities:
-- Play/pause/stop state machine with forward/reverse continuous playback
-- Frame-step forward/backward even when paused
-- Drives tick events that request frames from the cache/decoder
-- Delegates position math to Sync controller
-- Maintains lockstep between videos respecting offsets
-- Creates and updates PrefillStrategy instances for frame caches
+- **State machine:** ``play`` / ``play_forward`` / ``play_reverse`` / ``pause`` / ``stop`` /
+  ``shutdown`` — ``PlaybackState`` and ``PlaybackDirection``.
+- **Seek-class delivery:** ``deliver_at_targets`` / ``deliver_current`` issue both streams'
+  ``request_committed`` / ``request_preview`` at explicit PTS targets and **paired paint**.
+- **Frame step (PTS-first):** ``frame_step_forward`` / ``frame_step_backward`` choose video 1's
+  target from the last package's lattice neighbour, propagate **T**, derive video 2 at **T + Δ**,
+  cancel prefetch, request both committed pictures, paint per-pane, then reconcile **T** once.
+- **Continuous playback:** ``tick(delta_time)`` advances **T** in master ticks; per-stream
+  ``request_committed`` when the target PTS crosses the cache lattice; **per-pane paint**.
+- **Prefetch:** ``Optional[PrefillStrategy]`` per cache, submitted by ``_submit_prefetch`` per
+  playback state after step/seek.
 """
 
-import threading
-from typing import Callable, Iterator, Optional, Tuple
+from enum import Enum, auto
+from typing import Callable, Optional, Tuple
 
-from video_comparator.cache.frame_cache import FrameCache, print_framedebug
+from video_comparator.cache.frame_cache import (
+    CacheCapacityError,
+    FrameCache,
+    InvalidPresentationKeyError,
+    print_framedebug,
+)
 from video_comparator.cache.frame_result import FrameResult
-from video_comparator.cache.prefill_strategy import PrefillStrategy, TrivialPrefillStrategy
+from video_comparator.cache.prefill_strategy import PowerOfTwoPrefillStrategy, PrefillMode
 from video_comparator.common.types import FrameRequestStatus, PlaybackDirection, PlaybackState
 from video_comparator.decode.video_decoder import VideoDecoder
 from video_comparator.errors.error_handler import ErrorHandler
-from video_comparator.media.video_metadata import VideoMetadata
+from video_comparator.sync.presentation_ticks import nominal_frame_period_pts_ticks
 from video_comparator.sync.timeline_controller import TimelineController
+from video_comparator.sync.timeline_ticks import seconds_to_master_ticks
+
+
+class DeliveryMode(Enum):
+    """Frame-delivery fidelity for :meth:`PlaybackController.deliver_at_targets`.
+
+    ``COMMITTED`` is frame-accurate (fills the KDS to the target); ``PREVIEW`` is keyframes-only
+    (slider drag) and never fills a KDS.
+    """
+
+    PREVIEW = auto()
+    COMMITTED = auto()
 
 
 class PlaybackError(Exception):
@@ -69,49 +90,83 @@ class PlaybackController:
         self.frame_callback: Optional[
             Callable[[FrameResult, FrameResult, float, int, float, int], None]
         ] = frame_callback
+        # Bind each cache to its decoder once so committed/preview/prefetch requests can decode (L3).
+        if decoder_video1 is not None:
+            frame_cache_video1.attach_decoder(decoder_video1)
+        if decoder_video2 is not None:
+            frame_cache_video2.attach_decoder(decoder_video2)
         self.state: PlaybackState = PlaybackState.STOPPED
         self.playback_direction: PlaybackDirection = PlaybackDirection.FORWARD
         self.playback_speed: float = 1.0
-        self._prefill_strategy_video1: Optional[PrefillStrategy] = None
-        self._prefill_strategy_video2: Optional[PrefillStrategy] = None
-        self._last_position: float = -1.0
+        self._last_position_ticks: int = -1
 
-        self._sync_lock = threading.Lock()
-        self._pending_result_video1: Optional[FrameResult] = None
-        self._pending_result_video2: Optional[FrameResult] = None
+        self._play_limit_timeline_seconds: Optional[float] = None
+        self._play_limit_elapsed_timeline_seconds: float = 0.0
+        self._play_limit_start_ticks: int = 0
+        # Last package per stream feeds the lattice-led frame step (next/prev_presentation_pts).
+        self._last_result_video1: Optional[FrameResult] = None
+        self._last_result_video2: Optional[FrameResult] = None
 
-    def play(self) -> None:
+    def play(self, limit_seconds: Optional[float] = None) -> None:
         """Start or resume playback.
 
-        From STOPPED, direction is forward. From PAUSED, the previous playback direction is kept.
+        From STOPPED, direction is forward unless ``limit_seconds`` is negative (reverse timed play).
+        From PAUSED, the previous playback direction is kept.
+
+        Args:
+            limit_seconds: If set, pause automatically after this much **timeline** time elapses
+                (sum of ``tick`` deltas × ``playback_speed``). Negative values select reverse
+                play and use ``abs(limit_seconds)`` as the duration. ``None`` means no limit.
         """
-        if self.state == PlaybackState.STOPPED:
+        if limit_seconds is not None:
+            if limit_seconds == 0:
+                raise ValueError("limit_seconds must be non-zero when set")
+            if limit_seconds < 0:
+                self.playback_direction = PlaybackDirection.REVERSE
+                limit_seconds = abs(limit_seconds)
+            elif self.state == PlaybackState.STOPPED:
+                self.playback_direction = PlaybackDirection.FORWARD
+        elif self.state == PlaybackState.STOPPED:
             self.playback_direction = PlaybackDirection.FORWARD
+        self._arm_play_limit(limit_seconds)
         self._transition_to_playing()
 
-    def play_forward(self) -> None:
-        """Play forward; if already playing in reverse, switches direction without moving the timeline."""
-        prev_direction = self.playback_direction
+    def play_forward(self, limit_seconds: Optional[float] = None) -> None:
+        """Play forward; if already playing in reverse, switches direction without moving the timeline.
+
+        Args:
+            limit_seconds: If set, pause after this much timeline time (must be > 0).
+        """
+        if limit_seconds is not None:
+            if limit_seconds <= 0:
+                raise ValueError("limit_seconds must be positive for play_forward")
+            self._arm_play_limit(limit_seconds)
+        else:
+            self._clear_play_limit()
         self.playback_direction = PlaybackDirection.FORWARD
         self._transition_to_playing()
-        if self.state == PlaybackState.PLAYING and prev_direction != PlaybackDirection.FORWARD:
-            self._last_position = -1.0
-            self._request_frames()
 
-    def play_reverse(self) -> None:
-        """Play in reverse; if already playing forward, switches direction without moving the timeline."""
-        prev_direction = self.playback_direction
+    def play_reverse(self, limit_seconds: Optional[float] = None) -> None:
+        """Play in reverse; if already playing forward, switches direction without moving the timeline.
+
+        Args:
+            limit_seconds: If set, pause after this much timeline time (must be > 0).
+        """
+        if limit_seconds is not None:
+            if limit_seconds <= 0:
+                raise ValueError("limit_seconds must be positive for play_reverse")
+            self._arm_play_limit(limit_seconds)
+        else:
+            self._clear_play_limit()
         self.playback_direction = PlaybackDirection.REVERSE
         self._transition_to_playing()
-        if self.state == PlaybackState.PLAYING and prev_direction != PlaybackDirection.REVERSE:
-            self._last_position = -1.0
-            self._request_frames()
 
     def _transition_to_playing(self) -> None:
         """Enter PLAYING from STOPPED or PAUSED, or keep PLAYING (e.g. after direction change)."""
         if self.state == PlaybackState.STOPPED:
             self.state = PlaybackState.PLAYING
-            self._update_prefill_strategies()
+            self._last_position_ticks = -1
+            self.deliver_current()
         elif self.state == PlaybackState.PAUSED:
             self.state = PlaybackState.PLAYING
         elif self.state == PlaybackState.PLAYING:
@@ -121,6 +176,7 @@ class PlaybackController:
 
     def pause(self) -> None:
         """Pause playback."""
+        self._clear_play_limit()
         if self.state == PlaybackState.PLAYING:
             self.state = PlaybackState.PAUSED
         elif self.state == PlaybackState.PAUSED:
@@ -129,25 +185,47 @@ class PlaybackController:
             raise PlaybackStateError(f"Invalid state transition from {self.state} to PAUSED")
 
     def stop(self) -> None:
-        """Stop playback and reset to beginning."""
-        if self.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
-            self.state = PlaybackState.STOPPED
-            self.playback_direction = PlaybackDirection.FORWARD
-            self.timeline_controller.set_position(0.0)
-            self._update_prefill_strategies()
-        elif self.state == PlaybackState.STOPPED:
-            pass
-        else:
-            raise PlaybackStateError(f"Invalid state transition from {self.state} to STOPPED")
+        """Stop playback and reset master timeline to start (T = 0). Idempotent."""
+        self._clear_play_limit()
+        self.state = PlaybackState.STOPPED
+        self.playback_direction = PlaybackDirection.FORWARD
+        self.timeline_controller.set_position(0.0)
+        self.frame_cache_video1.cancel_prefetch()
+        self.frame_cache_video2.cancel_prefetch()
+        self.deliver_current()
 
     def shutdown(self) -> None:
         """Quiesce playback state for application teardown without requesting frames."""
+        self._clear_play_limit()
         self.state = PlaybackState.STOPPED
         self.playback_direction = PlaybackDirection.FORWARD
-        self._last_position = -1.0
-        with self._sync_lock:
-            self._pending_result_video1 = None
-            self._pending_result_video2 = None
+        self._last_position_ticks = -1
+
+    def _arm_play_limit(self, limit_seconds: Optional[float]) -> None:
+        """Start (or restart) timed-play countdown in timeline seconds."""
+        if limit_seconds is None:
+            self._clear_play_limit()
+            return
+        if limit_seconds <= 0:
+            raise ValueError(f"limit_seconds must be > 0, got {limit_seconds}")
+        self._play_limit_timeline_seconds = limit_seconds
+        self._play_limit_elapsed_timeline_seconds = 0.0
+        self._play_limit_start_ticks = self.timeline_controller.get_master_position_ticks()
+
+    def _clear_play_limit(self) -> None:
+        self._play_limit_timeline_seconds = None
+        self._play_limit_elapsed_timeline_seconds = 0.0
+        self._play_limit_start_ticks = 0
+
+    def _maybe_pause_on_play_limit(self, delta_time: float) -> None:
+        """Pause when timed play has consumed its timeline-duration budget."""
+        if self._play_limit_timeline_seconds is None:
+            return
+        self._play_limit_elapsed_timeline_seconds += delta_time * self.playback_speed
+        if self._play_limit_elapsed_timeline_seconds >= self._play_limit_timeline_seconds:
+            self._clear_play_limit()
+            if self.state == PlaybackState.PLAYING:
+                self.pause()
 
     def _get_max_duration(self) -> float:
         """Return effective max timeline duration (handles one or two videos)."""
@@ -155,35 +233,167 @@ class PlaybackController:
         return max_position
 
     def frame_step_forward(self) -> None:
-        """Step forward one frame in both videos."""
-        current_time = self.timeline_controller.current_position
-        fps_video1 = self.timeline_controller.metadata_video1.fps
-        frame_duration = 1.0 / fps_video1
-
-        new_time = current_time + (frame_duration * self.playback_speed)
-        max_duration = self._get_max_duration()
-        new_time = min(new_time, max_duration)
-
-        print_framedebug("Step forward requested: position %.3f -> %.3f" % (current_time, new_time))
-        self.timeline_controller.set_position(new_time)
-        self._request_frames()
+        """Step forward one presentation picture per stream (master **T** advances one frame period)."""
+        self._frame_step(reverse=False)
 
     def frame_step_backward(self) -> None:
-        """Step backward one frame in both videos."""
-        current_time = self.timeline_controller.current_position
-        fps_video1 = self.timeline_controller.metadata_video1.fps
-        frame_duration = 1.0 / fps_video1
+        """Step backward one presentation picture per stream."""
+        self._frame_step(reverse=True)
 
-        new_time = current_time - (frame_duration * self.playback_speed)
-        new_time = max(0.0, new_time)
+    def _frame_step(self, *, reverse: bool) -> None:
+        """Lattice-led ±1 presentation step (per-pane paint, single **T** reconcile, acyclic).
 
-        self.timeline_controller.set_position(new_time)
-        self._request_frames()
+        Chooses video 1's target from the last delivered package's lattice neighbour, propagates
+        master **T**, derives video 2 at **T + Δ**, cancels prefetch, requests both committed
+        pictures, paints, then reconciles **T** once from video 1's delivered PTS — never
+        re-fetching afterward (acyclic rule).
+        """
+        before = self.timeline_controller.get_master_position_ticks()
+        min_ticks, max_ticks = self.timeline_controller.get_effective_range_ticks()
+        if (reverse and before <= min_ticks) or (not reverse and before >= max_ticks):
+            return
+        last_v1 = self._last_result_video1
+        target_v1 = self.timeline_controller.step_target_pts_video1(
+            reverse=reverse,
+            next_pts=last_v1.next_presentation_pts if last_v1 is not None else None,
+            prev_pts=last_v1.prev_presentation_pts if last_v1 is not None else None,
+        )
+        self.timeline_controller.propagate_master_from_video1_pts(target_v1)
+        _, target_v2 = self.timeline_controller.get_target_pts_ticks()
+        print_framedebug(
+            "Step %s requested: ticks %d -> %d"
+            % ("backward" if reverse else "forward", before, self.timeline_controller.get_master_position_ticks())
+        )
+        self.frame_cache_video1.cancel_prefetch()
+        self.frame_cache_video2.cancel_prefetch()
+        result_v1 = self._request_stream(1, target_v1, DeliveryMode.COMMITTED, lattice_target=True)
+        result_v2 = self._request_stream(2, target_v2, DeliveryMode.COMMITTED, lattice_target=True)
+        self._invoke_frame_callback(result_v1, result_v2)
+        if result_v1.presentation_key >= 0:
+            self.timeline_controller.reconcile_master_from_video1_pts(result_v1.presentation_key)
+        self._last_position_ticks = self.timeline_controller.get_master_position_ticks()
+        self._submit_prefetch()
+
+    def deliver_at_targets(self, mode: DeliveryMode, target_pts_v1: int, target_pts_v2: int) -> None:
+        """Seek-class paired delivery: request both streams at explicit PTS targets and paint together.
+
+        COMMITTED is frame-accurate; PREVIEW is keyframes-only (slider drag). A missing-stream pane
+        receives an empty placeholder so the paired paint still fires for the present stream.
+        """
+        result_v1 = self._request_stream(1, target_pts_v1, mode)
+        result_v2 = self._request_stream(2, target_pts_v2, mode)
+        self._invoke_frame_callback(result_v1, result_v2)
+        self._submit_prefetch()
+
+    def deliver_current(self, mode: DeliveryMode = DeliveryMode.COMMITTED) -> None:
+        """Paired delivery at the current (**T**, **Δ**) PTS targets (seek / ±10s / load / stop / paused-Δ)."""
+        target_v1, target_v2 = self.timeline_controller.get_target_pts_ticks()
+        self._last_position_ticks = self.timeline_controller.get_master_position_ticks()
+        self.deliver_at_targets(mode, target_v1, target_v2)
+
+    def _request_stream(
+        self,
+        video_id: int,
+        target_pts_ticks: int,
+        mode: DeliveryMode,
+        *,
+        lattice_target: bool = False,
+    ) -> FrameResult:
+        """Request one stream's picture at ``target_pts_ticks`` (COMMITTED frame-accurate / PREVIEW keyframe).
+
+        Returns an empty SUCCESS placeholder when that stream has no decoder (single-video panes).
+        """
+        if video_id == 1:
+            cache, decoder = self.frame_cache_video1, self.decoder_video1
+        else:
+            cache, decoder = self.frame_cache_video2, self.decoder_video2
+        if decoder is None:
+            return FrameResult(frame=None, status=FrameRequestStatus.SUCCESS)
+        target = max(0, target_pts_ticks)
+        try:
+            if mode is DeliveryMode.PREVIEW:
+                return cache.request_preview(target)
+            return cache.request_committed(target, lattice_target=lattice_target)
+        except (InvalidPresentationKeyError, CacheCapacityError) as error:
+            return FrameResult(
+                frame=None,
+                status=FrameRequestStatus.OUT_OF_RANGE,
+                error=error,
+                presentation_key=target,
+            )
+
+    def _prefetch_mode_for_state(self) -> Optional[PrefillMode]:
+        """Background prefill direction per playback state (None for STOPPED / no prefetch)."""
+        if self.state == PlaybackState.STOPPED:
+            return None
+        if self.state == PlaybackState.PAUSED:
+            return PrefillMode.BIDIRECTIONAL
+        return PrefillMode.FORWARD if self.playback_direction == PlaybackDirection.FORWARD else PrefillMode.REVERSE
+
+    def _submit_prefetch(self) -> None:
+        """(Re)submit background goal-state prefetch for both streams per playback state.
+
+        Non-blocking: each cache skips while a prior burst is in flight and re-anchors from the
+        current playhead on the next submission. UI committed requests preempt via ``cancel_prefetch``.
+        """
+        mode = self._prefetch_mode_for_state()
+        if mode is None:
+            return
+        target_v1, target_v2 = self.timeline_controller.get_target_pts_ticks()
+        last_v1, last_v2 = self._last_result_video1, self._last_result_video2
+        self._start_stream_prefetch(self.frame_cache_video1, self.decoder_video1, target_v1, mode, last_v1)
+        self._start_stream_prefetch(self.frame_cache_video2, self.decoder_video2, target_v2, mode, last_v2)
+
+    def _start_stream_prefetch(
+        self,
+        cache: FrameCache,
+        decoder: Optional[VideoDecoder],
+        anchor_pts: int,
+        mode: PrefillMode,
+        last_result: Optional[FrameResult],
+    ) -> None:
+        if decoder is None:
+            return
+        strategy = PowerOfTwoPrefillStrategy(
+            max(0, anchor_pts),
+            nominal_frame_period_pts_ticks(decoder.metadata),
+            mode,
+            next_pts=last_result.next_presentation_pts if last_result is not None else None,
+            prev_pts=last_result.prev_presentation_pts if last_result is not None else None,
+        )
+        cache.start_background_prefetch(strategy, decoder)
+
+    def _stream_needs_tick_delivery(
+        self,
+        last: Optional[FrameResult],
+        target_pts: int,
+        *,
+        forward: bool,
+    ) -> bool:
+        """True when ``target_pts`` crosses the last package's lattice neighbour in play direction."""
+        if last is None or last.presentation_key < 0:
+            return True
+        if forward:
+            next_pts = last.next_presentation_pts
+            if next_pts is None:
+                return target_pts > last.presentation_key
+            return target_pts >= next_pts
+        prev_pts = last.prev_presentation_pts
+        if prev_pts is None:
+            return target_pts < last.presentation_key
+        return target_pts <= prev_pts
+
+    def _placeholder_result(self) -> FrameResult:
+        return FrameResult(frame=None, status=FrameRequestStatus.SUCCESS)
 
     def tick(self, delta_time: float) -> None:
-        """Advance playback by delta_time seconds.
+        """Advance playback by ``delta_time`` seconds in master tick space.
 
-        This method should be called periodically (e.g., from a GUI timer) to advance playback.
+        Called periodically from the UI timer while ``PLAYING``. Converts elapsed time to
+        integer master ticks once, clamps to ``get_effective_range_ticks()``, and halts at the
+        boundary by entering ``PAUSED`` (not ``STOPPED``). When a stream's target PTS crosses
+        its lattice, issues ``request_committed`` for that stream and paints (unchanged streams
+        reuse the last package).
 
         Args:
             delta_time: Time elapsed since last tick in seconds
@@ -191,181 +401,89 @@ class PlaybackController:
         if self.state != PlaybackState.PLAYING:
             return
 
-        current_time = self.timeline_controller.current_position
-        min_duration, max_duration = self.timeline_controller.get_effective_range()
-        step = delta_time * self.playback_speed
+        min_ticks, max_ticks = self.timeline_controller.get_effective_range_ticks()
+        current_ticks = self.timeline_controller.get_master_position_ticks()
+        step_ticks = seconds_to_master_ticks(delta_time * self.playback_speed)
+        forward = self.playback_direction == PlaybackDirection.FORWARD
 
-        if self.playback_direction == PlaybackDirection.FORWARD:
-            new_time = current_time + step
-            if new_time >= max_duration:
-                new_time = max_duration
-                self.state = PlaybackState.STOPPED
+        if forward:
+            new_ticks = current_ticks + step_ticks
+            if self._play_limit_timeline_seconds is not None:
+                cap_ticks = self._play_limit_start_ticks + seconds_to_master_ticks(self._play_limit_timeline_seconds)
+                if new_ticks > cap_ticks:
+                    new_ticks = cap_ticks
+            if new_ticks >= max_ticks:
+                new_ticks = max_ticks
+                self.state = PlaybackState.PAUSED
         else:
-            new_time = current_time - step
-            if new_time <= min_duration:
-                new_time = min_duration
-                self.state = PlaybackState.STOPPED
+            new_ticks = current_ticks - step_ticks
+            if self._play_limit_timeline_seconds is not None:
+                cap_ticks = self._play_limit_start_ticks - seconds_to_master_ticks(self._play_limit_timeline_seconds)
+                if new_ticks < cap_ticks:
+                    new_ticks = cap_ticks
+            if new_ticks <= min_ticks:
+                new_ticks = min_ticks
+                self.state = PlaybackState.PAUSED
 
-        self.timeline_controller.set_position(new_time)
-        self._request_frames()
+        self.timeline_controller.set_master_position_ticks(new_ticks)
+        self._last_position_ticks = new_ticks
+        self._maybe_pause_on_play_limit(delta_time)
 
-    def request_frames_at_current_position(self) -> None:
-        """Request frames for the current timeline position (e.g. after loading videos)."""
-        self._last_position = -1.0
-        self._request_frames()
-
-    def _request_frames(self) -> None:
-        """Request current frames from frame caches using prefill strategies."""
-        self._update_prefill_strategies()
-
-    def _update_prefill_strategies(self) -> None:
-        """Update PrefillStrategy instances for both frame caches based on current position."""
-        current_position = self.timeline_controller.current_position
-
-        if current_position == self._last_position:
+        target_v1, target_v2 = self.timeline_controller.get_target_pts_ticks()
+        needs_v1 = self._stream_needs_tick_delivery(self._last_result_video1, target_v1, forward=forward)
+        needs_v2 = self._stream_needs_tick_delivery(self._last_result_video2, target_v2, forward=forward)
+        if not needs_v1 and not needs_v2:
             return
 
-        self._last_position = current_position
-
-        frame_video1 = self.timeline_controller.get_resolved_frame_video1()
-        frame_video2 = self.timeline_controller.get_resolved_frame_video2()
-
-        frames_video1 = self._generate_protected_frame_sequence(
-            frame_video1, self.timeline_controller.metadata_video1, self.playback_direction
+        result_v1 = (
+            self._request_stream(1, target_v1, DeliveryMode.COMMITTED)
+            if needs_v1
+            else (self._last_result_video1 or self._placeholder_result())
         )
-        frames_video2 = self._generate_protected_frame_sequence(
-            frame_video2, self.timeline_controller.metadata_video2, self.playback_direction
+        result_v2 = (
+            self._request_stream(2, target_v2, DeliveryMode.COMMITTED)
+            if needs_v2
+            else (self._last_result_video2 or self._placeholder_result())
         )
+        self._invoke_frame_callback(result_v1, result_v2)
+        self._submit_prefetch()
 
-        self._prefill_strategy_video1 = TrivialPrefillStrategy(frames_video1)
-        self._prefill_strategy_video2 = TrivialPrefillStrategy(frames_video2)
-
-        print_framedebug(
-            "PlaybackController: requesting frames at position %.3f "
-            "frame_v1=%d frame_v2=%d" % (current_position, frame_video1, frame_video2)
-        )
-
-        with self._sync_lock:
-            self._pending_result_video1 = None
-            self._pending_result_video2 = None
-
-        placeholder = FrameResult(0, None, FrameRequestStatus.SUCCESS, None)
-        only_video1 = self.decoder_video2 is None
-        only_video2 = self.decoder_video1 is None
-
-        if self.decoder_video1 is not None:
-            self.frame_cache_video1.request_prefill_frame(
-                self._prefill_strategy_video1,
-                lambda result: self._handle_frame_result(1, result),
-                self.decoder_video1,
-            )
-        if self.decoder_video2 is not None:
-            self.frame_cache_video2.request_prefill_frame(
-                self._prefill_strategy_video2,
-                lambda result: self._handle_frame_result(2, result),
-                self.decoder_video2,
-            )
-
-        if only_video1:
-            self._handle_frame_result(2, placeholder)
-        elif only_video2:
-            self._handle_frame_result(1, placeholder)
-
-    def _handle_frame_result(self, video_id: int, result: FrameResult) -> None:
-        """Handle a frame result from one of the frame caches.
-
-        This method synchronizes both frame results and calls the user callback
-        only when both first frames have arrived. It handles CANCELLED and error
-        statuses appropriately. After both frames arrive, it signals both frame
-        caches that synchronization is complete.
-
-        Args:
-            video_id: 1 for video1, 2 for video2
-            result: FrameResult from the frame cache
-        """
-        print_framedebug(
-            "PlaybackController: frame result received video_id=%d "
-            "frame_number=%d status=%s has_frame=%s"
-            % (
-                video_id,
-                result.frame_number,
-                result.status.name,
-                result.frame is not None,
-            )
-        )
-        if result.status == FrameRequestStatus.CANCELLED:
-            print_framedebug("PlaybackController: frame discarded (cancelled)")
+    def _invoke_frame_callback(self, result_v1: FrameResult, result_v2: FrameResult) -> None:
+        """Record the last package per stream (lattice step) and paint from package metadata only."""
+        if result_v1.presentation_key >= 0:
+            self._last_result_video1 = result_v1
+        if result_v2.presentation_key >= 0:
+            self._last_result_video2 = result_v2
+        for video_id, result in ((1, result_v1), (2, result_v2)):
+            if result.status != FrameRequestStatus.SUCCESS and result.error is not None:
+                self.error_handler.handle_error(self._annotate_error_with_video_context(video_id, result.error))
+        if self.frame_callback is None:
             return
+        time_v1, frame_v1 = self._overlay_from_package(result_v1)
+        time_v2, frame_v2 = self._overlay_from_package(result_v2)
+        self.frame_callback(result_v1, result_v2, time_v1, frame_v1, time_v2, frame_v2)
 
-        if result.status != FrameRequestStatus.SUCCESS and result.error is not None:
-            self.error_handler.handle_error(result.error)
+    def _overlay_from_package(self, result: FrameResult) -> Tuple[float, int]:
+        """Overlay (time seconds, presentation ordinal) from the delivered package only."""
+        time_s = (
+            result.resolved_presentation_time_seconds if result.resolved_presentation_time_seconds is not None else 0.0
+        )
+        return time_s, result.presentation_ordinal
 
-        with self._sync_lock:
-            if video_id == 1:
-                self._pending_result_video1 = result
-            else:
-                self._pending_result_video2 = result
-
-            if self._pending_result_video1 is not None and self._pending_result_video2 is not None:
-                result1 = self._pending_result_video1
-                result2 = self._pending_result_video2
-                self._pending_result_video1 = None
-                self._pending_result_video2 = None
-
-                if self.frame_callback is not None:
-                    time_v1 = self.timeline_controller.get_resolved_time_video1()
-                    frame_v1 = self.timeline_controller.get_resolved_frame_video1()
-                    time_v2 = self.timeline_controller.get_resolved_time_video2()
-                    frame_v2 = self.timeline_controller.get_resolved_frame_video2()
-                    print_framedebug(
-                        "PlaybackController: invoking frame_callback " "frame_v1=%d frame_v2=%d" % (frame_v1, frame_v2)
-                    )
-                    self.frame_callback(result1, result2, time_v1, frame_v1, time_v2, frame_v2)
-
-                if self.decoder_video1 is not None:
-                    self.frame_cache_video1.signal_sync_complete()
-                if self.decoder_video2 is not None:
-                    self.frame_cache_video2.signal_sync_complete()
-
-    def _generate_protected_frame_sequence(
-        self,
-        current_frame: int,
-        metadata: VideoMetadata,
-        direction: PlaybackDirection,
-    ) -> Iterator[int]:
-        """Generate a sequence of frame indices to protect around the current frame.
-
-        The current (display) frame is yielded first so the frame cache delivers
-        it as the "first" frame to the callback. Remaining frames are for prefetch.
-
-        When playing in reverse, prefetch prioritizes frames before the current frame first
-        (decoder still seeks/decodes forward from keyframes as usual).
-
-        Args:
-            current_frame: Current frame index (display frame; must be first)
-            metadata: VideoMetadata for the video
-            direction: Active playback direction for prefetch ordering
-
-        Yields:
-            Frame indices in priority order (forward: current, ahead, behind; reverse: current, behind, ahead)
-        """
-        lookahead = 10
-        lookbehind = 5
-
-        end_frame = min(metadata.total_frames - 1, current_frame + lookahead)
-        start_frame = max(0, current_frame - lookbehind)
-
-        yield current_frame
-        if direction == PlaybackDirection.FORWARD:
-            for frame_idx in range(current_frame + 1, end_frame + 1):
-                yield frame_idx
-            for frame_idx in range(current_frame - 1, start_frame - 1, -1):
-                yield frame_idx
-        else:
-            for frame_idx in range(current_frame - 1, start_frame - 1, -1):
-                yield frame_idx
-            for frame_idx in range(current_frame + 1, end_frame + 1):
-                yield frame_idx
+    def _annotate_error_with_video_context(self, video_id: int, error: Exception) -> Exception:
+        """Attach decoder identity context (video slot and file) to frame errors."""
+        decoder = self.decoder_video1 if video_id == 1 else self.decoder_video2
+        file_path = None
+        if decoder is not None and decoder.metadata.file_path is not None:
+            file_path = decoder.metadata.file_path.name
+        decoder_label = f"video {video_id}"
+        if file_path is not None:
+            decoder_label = f"{decoder_label} ({file_path})"
+        annotated_message = f"{decoder_label}: {error}"
+        try:
+            return error.__class__(annotated_message)
+        except Exception:
+            return Exception(annotated_message)
 
     def set_playback_speed(self, speed: float) -> None:
         """Set playback speed multiplier.

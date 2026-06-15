@@ -31,7 +31,7 @@
 │  │  │         Timeline Slider (horizontal)               │  │ │
 │  │  └────────────────────────────────────────────────────┘  │ │
 │  │  ┌────────────────────────────────────────────────────┐  │ │
-│  │  │  Position Label: "00:00:00.000 / Frame 0 (V1), 0"  │  │ │
+│  │  │  Position Label: "00:00:00.000"                      │  │ │
 │  │  └────────────────────────────────────────────────────┘  │ │
 │  │                                                          │ │
 │  │  Row 2: Playback Controls                                │ │
@@ -124,16 +124,3 @@ MainFrame (wx.Frame)
    - Buttons: Natural size (no expansion)
    - Sliders: Expand horizontally (proportion=1, flag=EXPAND)
    - Labels: Natural size
-
-## Current Problem
-
-The `ControlPanel` class creates all widgets but **never sets up a sizer** to lay them out. This causes all widgets to overlap at position (0,0) with default sizes.
-
-## Solution
-
-Add a `_create_layout()` method to `ControlPanel` that:
-1. Creates a vertical BoxSizer for the main panel
-2. Creates horizontal BoxSizers for each row of controls
-3. Adds widgets to their respective rows
-4. Adds rows to the main sizer
-5. Sets the sizer on the panel

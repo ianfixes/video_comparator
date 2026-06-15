@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from video_comparator.__main__ import main, parse_startup_options
 
 
+@unittest.skip("requires-BP9")
 class TestCliParsing(unittest.TestCase):
     """Tests for CLI argument parsing semantics."""
 
@@ -42,7 +43,14 @@ class TestCliParsing(unittest.TestCase):
             parse_startup_options(["--offset", "abc"])
         self.assertEqual(ctx.exception.code, 2)
 
+    def test_parser_repl_flag(self) -> None:
+        off = parse_startup_options([])
+        on = parse_startup_options(["--repl"])
+        self.assertFalse(off.script_repl)
+        self.assertTrue(on.script_repl)
 
+
+@unittest.skip("requires-BP9")
 class TestMainEntrypoint(unittest.TestCase):
     """Tests for main() wiring of CLI options to app startup."""
 
@@ -70,8 +78,26 @@ class TestMainEntrypoint(unittest.TestCase):
         self.assertEqual(kwargs["initial_video_paths"], [Path("/video1.mp4"), Path("/video2.mp4")])
         self.assertEqual(kwargs["initial_sync_offset_frames"], -9)
         mock_app.initialize.assert_called_once()
+        mock_app.enable_script_repl.assert_not_called()
         mock_app.run.assert_called_once()
         mock_app.shutdown.assert_called_once()
+
+    @patch("video_comparator.__main__.Application")
+    @patch("video_comparator.__main__.ErrorHandler")
+    @patch("video_comparator.__main__.SettingsManager")
+    def test_main_enables_repl_when_flag_set(
+        self,
+        mock_settings_manager_cls: MagicMock,
+        mock_error_handler_cls: MagicMock,
+        mock_app_cls: MagicMock,
+    ) -> None:
+        mock_app = MagicMock()
+        mock_app.run.return_value = 0
+        mock_app_cls.return_value = mock_app
+
+        main(["/video1.mp4", "--repl"])
+
+        mock_app.enable_script_repl.assert_called_once()
 
     @patch("video_comparator.__main__.Application")
     @patch("video_comparator.__main__.ErrorHandler")

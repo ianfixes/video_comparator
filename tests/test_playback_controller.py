@@ -1,25 +1,28 @@
 """Unit tests for PlaybackController class."""
 
-import threading
-import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from typing import Optional
+from unittest.mock import MagicMock
 
 import numpy as np
 
-from video_comparator.cache.frame_cache import FrameCache
+from tests.frame_cache_stubs import wire_frame_cache_playback_fetch
+from video_comparator.cache.frame_cache import FrameCache, InvalidPresentationKeyError
 from video_comparator.cache.frame_result import FrameResult
+from video_comparator.cache.prefill_strategy import PrefillMode
 from video_comparator.common.types import FrameRequestStatus, PlaybackDirection, PlaybackState
-from video_comparator.decode.video_decoder import DecodeError, SeekError, VideoDecoder
+from video_comparator.decode.video_decoder import VideoDecoder
 from video_comparator.errors.error_handler import ErrorHandler
 from video_comparator.media.video_metadata import VideoMetadata
-from video_comparator.playback.playback_controller import PlaybackController, PlaybackStateError, SynchronizationError
+from video_comparator.playback.playback_controller import DeliveryMode, PlaybackController
+from video_comparator.sync.presentation_ticks import nominal_frame_period_pts_ticks, presentation_pts_ticks_from_seconds
 from video_comparator.sync.timeline_controller import TimelineController
+from video_comparator.sync.timeline_ticks import master_ticks_to_seconds, seconds_to_master_ticks
 
 
 class TestPlaybackController(unittest.TestCase):
-    """Test cases for PlaybackController class."""
+    """State machine, timed play, tick advancement, and lattice frame-step."""
 
     def setUp(self) -> None:
         """Set up test fixtures."""
@@ -52,72 +55,47 @@ class TestPlaybackController(unittest.TestCase):
         self.decoder_video2.metadata = self.metadata_24fps
         self.frame_cache_video1 = MagicMock(spec=FrameCache)
         self.frame_cache_video2 = MagicMock(spec=FrameCache)
+        wire_frame_cache_playback_fetch(self.frame_cache_video1, self.frame_cache_video2)
         self.error_handler = MagicMock(spec=ErrorHandler)
+
+    def _controller(self) -> PlaybackController:
+        return PlaybackController(
+            self.timeline_controller,
+            self.decoder_video1,
+            self.decoder_video2,
+            self.frame_cache_video1,
+            self.frame_cache_video2,
+            self.error_handler,
+        )
 
     def test_initial_state_is_stopped(self) -> None:
         """Test initial state is STOPPED."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
-        self.assertEqual(controller.state, PlaybackState.STOPPED)
+        self.assertEqual(self._controller().state, PlaybackState.STOPPED)
 
     def test_state_transition_stopped_to_playing(self) -> None:
         """Test state transition STOPPED → PLAYING."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        controller = self._controller()
         controller.play()
         self.assertEqual(controller.state, PlaybackState.PLAYING)
 
     def test_state_transition_playing_to_paused(self) -> None:
         """Test state transition PLAYING → PAUSED."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        controller = self._controller()
         controller.play()
         controller.pause()
         self.assertEqual(controller.state, PlaybackState.PAUSED)
 
     def test_state_transition_paused_to_playing(self) -> None:
         """Test state transition PAUSED → PLAYING."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        controller = self._controller()
         controller.play()
         controller.pause()
         controller.play()
         self.assertEqual(controller.state, PlaybackState.PLAYING)
 
     def test_state_transition_playing_to_stopped(self) -> None:
-        """Test state transition PLAYING → STOPPED."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Test state transition PLAYING → STOPPED resets master timeline to start."""
+        controller = self._controller()
         controller.play()
         controller.stop()
         self.assertEqual(controller.state, PlaybackState.STOPPED)
@@ -125,14 +103,7 @@ class TestPlaybackController(unittest.TestCase):
 
     def test_state_transition_paused_to_stopped(self) -> None:
         """Test state transition PAUSED → STOPPED."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        controller = self._controller()
         controller.play()
         controller.pause()
         controller.stop()
@@ -140,15 +111,8 @@ class TestPlaybackController(unittest.TestCase):
         self.assertEqual(self.timeline_controller.current_position, 0.0)
 
     def test_frame_step_forward_when_paused(self) -> None:
-        """Test frame_step_forward when paused."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Frame-step forward advances the timeline when paused."""
+        controller = self._controller()
         controller.play()
         controller.pause()
         initial_position = self.timeline_controller.current_position
@@ -156,30 +120,16 @@ class TestPlaybackController(unittest.TestCase):
         self.assertGreater(self.timeline_controller.current_position, initial_position)
 
     def test_frame_step_forward_when_playing(self) -> None:
-        """Test frame_step_forward when playing."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Frame-step forward advances the timeline when playing."""
+        controller = self._controller()
         controller.play()
         initial_position = self.timeline_controller.current_position
         controller.frame_step_forward()
         self.assertGreater(self.timeline_controller.current_position, initial_position)
 
     def test_frame_step_backward_when_paused(self) -> None:
-        """Test frame_step_backward when paused."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Frame-step backward retreats the timeline when paused."""
+        controller = self._controller()
         controller.play()
         self.timeline_controller.set_position(1.0)
         controller.pause()
@@ -188,15 +138,8 @@ class TestPlaybackController(unittest.TestCase):
         self.assertLess(self.timeline_controller.current_position, initial_position)
 
     def test_frame_step_backward_when_playing(self) -> None:
-        """Test frame_step_backward when playing."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Frame-step backward retreats the timeline when playing."""
+        controller = self._controller()
         controller.play()
         self.timeline_controller.set_position(1.0)
         initial_position = self.timeline_controller.current_position
@@ -204,95 +147,47 @@ class TestPlaybackController(unittest.TestCase):
         self.assertLess(self.timeline_controller.current_position, initial_position)
 
     def test_frame_step_forward_requests_correct_frames(self) -> None:
-        """Test frame_step_forward requests correct frames via FrameCache."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Frame-step cancels prefetch then requests one committed picture per stream (lattice-led)."""
+        controller = self._controller()
         controller.play()
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
         controller.frame_step_forward()
 
-        self.frame_cache_video1.request_prefill_frame.assert_called()
-        self.frame_cache_video2.request_prefill_frame.assert_called()
+        self.frame_cache_video1.cancel_prefetch.assert_called_once()
+        self.frame_cache_video2.cancel_prefetch.assert_called_once()
+        self.frame_cache_video1.request_committed.assert_called_once()
+        self.frame_cache_video2.request_committed.assert_called_once()
 
     def test_frame_step_backward_requests_correct_frames(self) -> None:
-        """Test frame_step_backward requests correct frames via FrameCache."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Frame-step backward requests one committed picture per stream after master **T** moves back."""
+        controller = self._controller()
         controller.play()
         self.timeline_controller.set_position(1.0)
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
         controller.frame_step_backward()
 
-        self.frame_cache_video1.request_prefill_frame.assert_called()
-        self.frame_cache_video2.request_prefill_frame.assert_called()
+        self.frame_cache_video1.cancel_prefetch.assert_called_once()
+        self.frame_cache_video2.cancel_prefetch.assert_called_once()
+        self.frame_cache_video1.request_committed.assert_called_once()
+        self.frame_cache_video2.request_committed.assert_called_once()
 
-    def test_play_maintains_lockstep_between_videos(self) -> None:
-        """Test play() maintains lockstep between videos."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+    def test_tick_loop_advances_master_in_tick_space(self) -> None:
+        """Test tick loop advances master **T** in tick space."""
+        controller = self._controller()
         controller.play()
-
-        self.frame_cache_video1.request_prefill_frame.assert_called()
-        self.frame_cache_video2.request_prefill_frame.assert_called()
-
-    def test_tick_loop_advances_both_videos_in_sync(self) -> None:
-        """Test tick loop advances both videos in sync."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
-        controller.play()
-        initial_position = self.timeline_controller.current_position
+        initial_ticks = self.timeline_controller.get_master_position_ticks()
         controller.tick(0.1)
-        self.assertGreater(self.timeline_controller.current_position, initial_position)
-
-    def test_playback_respects_sync_offsets(self) -> None:
-        """Test playback respects sync offsets."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
+        self.assertGreater(self.timeline_controller.get_master_position_ticks(), initial_ticks)
+        self.assertEqual(
+            self.timeline_controller.get_master_position_ticks() - initial_ticks,
+            seconds_to_master_ticks(0.1),
         )
-        self.timeline_controller.set_sync_offset(5)
-        controller.play()
-
-        frame_video1 = self.timeline_controller.get_resolved_frame_video1()
-        frame_video2 = self.timeline_controller.get_resolved_frame_video2()
-        self.assertEqual(frame_video2, frame_video1 + 5)
 
     def test_playback_speed_adjustment(self) -> None:
-        """Test playback speed adjustment."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Test playback speed adjustment scales tick advancement."""
+        controller = self._controller()
         controller.set_playback_speed(2.0)
         self.assertEqual(controller.playback_speed, 2.0)
 
@@ -304,44 +199,23 @@ class TestPlaybackController(unittest.TestCase):
 
     def test_playback_speed_validation(self) -> None:
         """Test playback speed validation."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        controller = self._controller()
         with self.assertRaises(ValueError):
             controller.set_playback_speed(0.0)
         with self.assertRaises(ValueError):
             controller.set_playback_speed(-1.0)
 
     def test_edge_case_step_at_start_of_video(self) -> None:
-        """Test edge case: step at start of video."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Test edge case: step backward at start of video stays clamped."""
+        controller = self._controller()
         controller.play()
         self.timeline_controller.set_position(0.0)
         controller.frame_step_backward()
         self.assertEqual(self.timeline_controller.current_position, 0.0)
 
     def test_edge_case_step_at_end_of_video(self) -> None:
-        """Test edge case: step at end of video."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Test edge case: step forward at end of video stays clamped."""
+        controller = self._controller()
         controller.play()
         max_duration = min(self.metadata_30fps.duration, self.metadata_24fps.duration)
         self.timeline_controller.set_position(max_duration)
@@ -349,399 +223,85 @@ class TestPlaybackController(unittest.TestCase):
         controller.frame_step_forward()
         self.assertEqual(self.timeline_controller.current_position, initial_position)
 
-    def test_prefill_strategy_creation_for_each_video(self) -> None:
-        """Test PrefillStrategy creation for each video."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
-        controller.play()
-
-        self.frame_cache_video1.request_prefill_frame.assert_called_once()
-        self.frame_cache_video2.request_prefill_frame.assert_called_once()
-
-        call1 = self.frame_cache_video1.request_prefill_frame.call_args
-        call2 = self.frame_cache_video2.request_prefill_frame.call_args
-
-        self.assertIsNotNone(call1)
-        self.assertIsNotNone(call2)
-        if call1 and call2:
-            strategy1 = call1[0][0]
-            strategy2 = call2[0][0]
-            self.assertIsNotNone(strategy1)
-            self.assertIsNotNone(strategy2)
-
-    def test_prefill_strategy_updates_when_position_changes(self) -> None:
-        """Test PrefillStrategy updates when position changes."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
-        controller.play()
-        self.frame_cache_video1.request_prefill_frame.reset_mock()
-        self.frame_cache_video2.request_prefill_frame.reset_mock()
-
-        controller.frame_step_forward()
-        self.frame_cache_video1.request_prefill_frame.assert_called()
-        self.frame_cache_video2.request_prefill_frame.assert_called()
-
-    def test_prefill_strategy_handles_different_framerates(self) -> None:
-        """Test PrefillStrategy handles different framerates correctly."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
-        controller.play()
-
-        frame_video1 = self.timeline_controller.get_resolved_frame_video1()
-        frame_video2 = self.timeline_controller.get_resolved_frame_video2()
-
-        self.assertIsNotNone(frame_video1)
-        self.assertIsNotNone(frame_video2)
-
-    def test_synchronization_both_frames_deliver_before_callback(self) -> None:
-        """Test synchronization: both frame caches deliver first frames before user callback."""
-        callback_results = []
-        callback_lock = threading.Lock()
-
-        def frame_callback(
-            result1: FrameResult,
-            result2: FrameResult,
-            _t1: float,
-            _f1: int,
-            _t2: float,
-            _f2: int,
-        ) -> None:
-            with callback_lock:
-                callback_results.append((result1, result2))
-
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-            frame_callback=frame_callback,
-        )
-
-        frame1 = np.zeros((1080, 1920, 3), dtype=np.uint8)
-        frame2 = np.zeros((1080, 1920, 3), dtype=np.uint8)
-
-        result1 = FrameResult(frame_number=0, frame=frame1, status=FrameRequestStatus.SUCCESS)
-        result2 = FrameResult(frame_number=0, frame=frame2, status=FrameRequestStatus.SUCCESS)
-
-        controller.play()
-
-        callback_video1 = None
-        callback_video2 = None
-
-        def capture_callback_video1(result: FrameResult) -> None:
-            nonlocal callback_video1
-            callback_video1 = result
-            controller._handle_frame_result(1, result)
-
-        def capture_callback_video2(result: FrameResult) -> None:
-            nonlocal callback_video2
-            callback_video2 = result
-            controller._handle_frame_result(2, result)
-
-        call1 = self.frame_cache_video1.request_prefill_frame.call_args
-        call2 = self.frame_cache_video2.request_prefill_frame.call_args
-
-        if call1 and call2:
-            callback1 = call1[0][1]
-            callback2 = call2[0][1]
-
-            callback1(result1)
-            self.assertIsNone(callback_video1)
-            self.assertEqual(len(callback_results), 0)
-
-            callback2(result2)
-            time.sleep(0.1)
-            self.assertEqual(len(callback_results), 1)
-
-    def test_signal_sync_complete_called_after_both_frames_arrive(self) -> None:
-        """Test synchronization: signal_sync_complete() called on both caches after both first frames arrive."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
-
-        frame1 = np.zeros((1080, 1920, 3), dtype=np.uint8)
-        frame2 = np.zeros((1080, 1920, 3), dtype=np.uint8)
-
-        result1 = FrameResult(frame_number=0, frame=frame1, status=FrameRequestStatus.SUCCESS)
-        result2 = FrameResult(frame_number=0, frame=frame2, status=FrameRequestStatus.SUCCESS)
-
-        controller.play()
-
-        call1 = self.frame_cache_video1.request_prefill_frame.call_args
-        call2 = self.frame_cache_video2.request_prefill_frame.call_args
-
-        if call1 and call2:
-            callback1 = call1[0][1]
-            callback2 = call2[0][1]
-
-            callback1(result1)
-            self.frame_cache_video1.signal_sync_complete.assert_not_called()
-            self.frame_cache_video2.signal_sync_complete.assert_not_called()
-
-            callback2(result2)
-            time.sleep(0.1)
-            self.frame_cache_video1.signal_sync_complete.assert_called_once()
-            self.frame_cache_video2.signal_sync_complete.assert_called_once()
-
-    def test_sync_signal_sent_even_when_one_video_has_error(self) -> None:
-        """Test synchronization: sync signal sent even when one video has error."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
-
-        frame1 = np.zeros((1080, 1920, 3), dtype=np.uint8)
-        error = DecodeError("Decode failed")
-
-        result1 = FrameResult(frame_number=0, frame=frame1, status=FrameRequestStatus.SUCCESS)
-        result2 = FrameResult(frame_number=0, frame=None, status=FrameRequestStatus.DECODE_ERROR, error=error)
-
-        controller.play()
-
-        call1 = self.frame_cache_video1.request_prefill_frame.call_args
-        call2 = self.frame_cache_video2.request_prefill_frame.call_args
-
-        if call1 and call2:
-            callback1 = call1[0][1]
-            callback2 = call2[0][1]
-
-            callback1(result1)
-            callback2(result2)
-            time.sleep(0.1)
-
-            self.frame_cache_video1.signal_sync_complete.assert_called_once()
-            self.frame_cache_video2.signal_sync_complete.assert_called_once()
-            self.error_handler.handle_error.assert_called_once_with(error)
-
-    def test_cancelled_frame_result_status_handling(self) -> None:
-        """Test CANCELLED FrameResult status handling (discarded)."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
-
-        result = FrameResult(frame_number=0, frame=None, status=FrameRequestStatus.CANCELLED)
-
-        controller._handle_frame_result(1, result)
-
-        self.frame_cache_video1.signal_sync_complete.assert_not_called()
-        self.frame_cache_video2.signal_sync_complete.assert_not_called()
-
-    def test_error_frame_result_status_handling(self) -> None:
-        """Test error FrameResult status handling (ErrorHandler integration)."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
-
-        error = SeekError("Seek failed")
-        result = FrameResult(frame_number=0, frame=None, status=FrameRequestStatus.SEEK_ERROR, error=error)
-
-        controller._handle_frame_result(1, result)
-
-        self.error_handler.handle_error.assert_called_once_with(error)
-
-    def test_user_callback_receives_frame_result_objects(self) -> None:
-        """Test user callback receives FrameResult objects for both videos."""
-        callback_results = []
-
-        def frame_callback(
-            result1: FrameResult,
-            result2: FrameResult,
-            _t1: float,
-            _f1: int,
-            _t2: float,
-            _f2: int,
-        ) -> None:
-            callback_results.append((result1, result2))
-
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-            frame_callback=frame_callback,
-        )
-
-        frame1 = np.zeros((1080, 1920, 3), dtype=np.uint8)
-        frame2 = np.zeros((1080, 1920, 3), dtype=np.uint8)
-
-        result1 = FrameResult(frame_number=0, frame=frame1, status=FrameRequestStatus.SUCCESS)
-        result2 = FrameResult(frame_number=0, frame=frame2, status=FrameRequestStatus.SUCCESS)
-
-        controller.play()
-
-        call1 = self.frame_cache_video1.request_prefill_frame.call_args
-        call2 = self.frame_cache_video2.request_prefill_frame.call_args
-
-        if call1 and call2:
-            callback1 = call1[0][1]
-            callback2 = call2[0][1]
-
-            callback1(result1)
-            callback2(result2)
-            time.sleep(0.1)
-
-            self.assertEqual(len(callback_results), 1)
-            self.assertEqual(callback_results[0][0], result1)
-            self.assertEqual(callback_results[0][1], result2)
-
     def test_pause_step_forward_then_play_resumes_from_stepped_position(self) -> None:
-        """Pause -> step -> play advances from stepped timeline position without jump."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Pause -> step -> play advances **T** monotonically in tick space without jump."""
+        controller = self._controller()
         controller.play()
         controller.tick(0.1)
         controller.pause()
 
-        position_before_step = self.timeline_controller.current_position
+        ticks_after_pause = self.timeline_controller.get_master_position_ticks()
         controller.frame_step_forward()
-        stepped_position = self.timeline_controller.current_position
-        self.assertGreater(stepped_position, position_before_step)
+        stepped_ticks = self.timeline_controller.get_master_position_ticks()
+        self.assertGreater(stepped_ticks, ticks_after_pause)
 
         controller.play()
         controller.tick(0.1)
+        ticks_after_resume_tick = self.timeline_controller.get_master_position_ticks()
 
-        self.assertAlmostEqual(
-            self.timeline_controller.current_position,
-            stepped_position + 0.1,
-            places=6,
-        )
+        self.assertGreater(ticks_after_resume_tick, stepped_ticks)
+        self.assertEqual(ticks_after_resume_tick, stepped_ticks + seconds_to_master_ticks(0.1))
 
     def test_tick_stops_at_end_of_video(self) -> None:
-        """Test tick stops playback at end of video."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Forward play halts at the timeline end as PAUSED (Spec §5; STOPPED reserved for user Stop)."""
+        controller = self._controller()
         controller.play()
         max_duration = min(self.metadata_30fps.duration, self.metadata_24fps.duration)
         self.timeline_controller.set_position(max_duration - 0.1)
         controller.tick(1.0)
-        self.assertEqual(controller.state, PlaybackState.STOPPED)
+        self.assertEqual(controller.state, PlaybackState.PAUSED)
         self.assertEqual(self.timeline_controller.current_position, max_duration)
 
     def test_tick_does_nothing_when_not_playing(self) -> None:
         """Test tick does nothing when not playing."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        controller = self._controller()
         initial_position = self.timeline_controller.current_position
         controller.tick(0.1)
         self.assertEqual(self.timeline_controller.current_position, initial_position)
 
     def test_tick_reverse_decreases_timeline_preserving_sync_offset(self) -> None:
-        """Reverse tick moves timeline backward; resolved frames stay offset-aligned."""
-        meta_match = VideoMetadata(
-            file_path=Path("/test/video_sync.avi"),
-            duration=10.0,
-            fps=30.0,
-            width=1920,
-            height=1080,
-            pixel_format="yuv420p",
-            total_frames=300,
-            time_base=0.001,
-        )
-        timeline_match = TimelineController(meta_match, meta_match)
-        controller = PlaybackController(
-            timeline_match,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
-        timeline_match.set_sync_offset(5)
-        timeline_match.set_position(5.0)
+        """Reverse tick decreases **T**; resolved instants stay **Δ** apart (unlike fps)."""
+        self.timeline_controller.set_sync_offset(5)
+        self.timeline_controller.set_position(5.0)
+        offset_ticks = self.timeline_controller.get_sync_offset_ticks()
+        controller = self._controller()
         controller.play_reverse()
-        before = timeline_match.current_position
+        before_ticks = self.timeline_controller.get_master_position_ticks()
         controller.tick(0.1)
-        self.assertLess(timeline_match.current_position, before)
-        f1 = timeline_match.get_resolved_frame_video1()
-        f2 = timeline_match.get_resolved_frame_video2()
-        self.assertEqual(f2, f1 + 5)
+        self.assertLess(self.timeline_controller.get_master_position_ticks(), before_ticks)
+        self.assertEqual(self.timeline_controller.get_sync_offset_ticks(), offset_ticks)
+        time_delta = (
+            self.timeline_controller.get_resolved_time_video2() - self.timeline_controller.get_resolved_time_video1()
+        )
+        self.assertAlmostEqual(time_delta, master_ticks_to_seconds(offset_ticks), places=9)
+        self.assertEqual(
+            self.timeline_controller.get_resolved_pts_ticks_video1(),
+            presentation_pts_ticks_from_seconds(
+                self.timeline_controller.get_resolved_time_video1(),
+                self.metadata_30fps,
+            ),
+        )
+        self.assertEqual(
+            self.timeline_controller.get_resolved_pts_ticks_video2(),
+            presentation_pts_ticks_from_seconds(
+                self.timeline_controller.get_resolved_time_video2(),
+                self.metadata_24fps,
+            ),
+        )
 
     def test_tick_reverse_stops_at_timeline_start(self) -> None:
-        """Reverse playback clamps at minimum timeline position and stops."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        """Reverse playback clamps at the minimum timeline position and halts as PAUSED."""
+        controller = self._controller()
         controller.play_reverse()
         self.timeline_controller.set_position(0.05)
         controller.tick(1.0)
-        self.assertEqual(controller.state, PlaybackState.STOPPED)
+        self.assertEqual(controller.state, PlaybackState.PAUSED)
         min_p, _ = self.timeline_controller.get_effective_range()
         self.assertEqual(self.timeline_controller.current_position, min_p)
 
     def test_switch_reverse_to_forward_while_playing_no_timeline_jump(self) -> None:
         """Toggle direction during PLAYING keeps the current timeline instant."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        controller = self._controller()
         controller.play_reverse()
         self.timeline_controller.set_position(3.0)
         anchor = self.timeline_controller.current_position
@@ -752,14 +312,7 @@ class TestPlaybackController(unittest.TestCase):
 
     def test_playback_speed_applies_to_reverse_tick(self) -> None:
         """Reverse tick magnitude scales with playback_speed like forward."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        controller = self._controller()
         controller.set_playback_speed(2.0)
         controller.play_reverse()
         self.timeline_controller.set_position(5.0)
@@ -768,14 +321,7 @@ class TestPlaybackController(unittest.TestCase):
 
     def test_pause_then_play_resumes_reverse_direction(self) -> None:
         """Space-style resume keeps playback_direction after reverse play."""
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        controller = self._controller()
         controller.play_reverse()
         controller.pause()
         controller.play()
@@ -783,66 +329,246 @@ class TestPlaybackController(unittest.TestCase):
         self.assertEqual(controller.state, PlaybackState.PLAYING)
 
     def test_stop_resets_playback_direction_to_forward(self) -> None:
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        controller = self._controller()
         controller.play_reverse()
         controller.stop()
         self.assertEqual(controller.playback_direction, PlaybackDirection.FORWARD)
 
+    def test_play_forward_with_limit_pauses_after_timeline_elapsed(self) -> None:
+        """Timed forward play pauses once tick deltas × playback_speed reach the limit."""
+        controller = self._controller()
+        self.timeline_controller.set_position(1.0)
+        controller.play_forward(limit_seconds=0.2)
+        self.assertEqual(controller.state, PlaybackState.PLAYING)
+        controller.tick(0.1)
+        self.assertEqual(controller.state, PlaybackState.PLAYING)
+        controller.tick(0.1)
+        self.assertEqual(controller.state, PlaybackState.PAUSED)
+        self.assertIsNone(controller._play_limit_timeline_seconds)
+
+    def test_play_reverse_with_limit_pauses_after_timeline_elapsed(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(5.0)
+        controller.play_reverse(limit_seconds=0.15)
+        controller.tick(0.1)
+        self.assertEqual(controller.state, PlaybackState.PLAYING)
+        controller.tick(0.05)
+        self.assertEqual(controller.state, PlaybackState.PAUSED)
+
+    def test_play_signed_negative_limit_uses_reverse_then_pauses(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(3.0)
+        controller.play(limit_seconds=-0.1)
+        self.assertEqual(controller.playback_direction, PlaybackDirection.REVERSE)
+        controller.tick(0.1)
+        self.assertEqual(controller.state, PlaybackState.PAUSED)
+
+    def test_play_without_limit_does_not_auto_pause_before_timeline_end(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(1.0)
+        controller.play()
+        controller.tick(0.5)
+        self.assertEqual(controller.state, PlaybackState.PLAYING)
+        self.assertIsNone(controller._play_limit_timeline_seconds)
+
+    def test_timed_play_respects_playback_speed(self) -> None:
+        """Limit counts timeline seconds (delta × speed), not raw wall delta alone."""
+        controller = self._controller()
+        controller.set_playback_speed(2.0)
+        self.timeline_controller.set_position(2.0)
+        controller.play_forward(limit_seconds=0.2)
+        controller.tick(0.05)
+        self.assertEqual(controller.state, PlaybackState.PLAYING)
+        controller.tick(0.05)
+        self.assertEqual(controller.state, PlaybackState.PAUSED)
+
+    def test_manual_pause_clears_timed_play_limit(self) -> None:
+        controller = self._controller()
+        controller.play_forward(limit_seconds=10.0)
+        controller.pause()
+        self.assertIsNone(controller._play_limit_timeline_seconds)
+        controller.play()
+        controller.tick(0.2)
+        self.assertEqual(controller.state, PlaybackState.PLAYING)
+
+    def test_play_forward_limit_validation(self) -> None:
+        controller = self._controller()
+        with self.assertRaises(ValueError):
+            controller.play_forward(limit_seconds=0.0)
+        with self.assertRaises(ValueError):
+            controller.play_forward(limit_seconds=-1.0)
+        with self.assertRaises(ValueError):
+            controller.play(limit_seconds=0.0)
+
     def test_shutdown_quiesces_without_resetting_timeline_or_requesting_frames(self) -> None:
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
-        )
+        controller = self._controller()
         self.timeline_controller.set_position(2.0)
         controller.play_reverse()
-        self.frame_cache_video1.request_prefill_frame.reset_mock()
-        self.frame_cache_video2.request_prefill_frame.reset_mock()
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
 
         controller.shutdown()
 
         self.assertEqual(controller.state, PlaybackState.STOPPED)
         self.assertEqual(controller.playback_direction, PlaybackDirection.FORWARD)
         self.assertEqual(self.timeline_controller.current_position, 2.0)
-        self.frame_cache_video1.request_prefill_frame.assert_not_called()
-        self.frame_cache_video2.request_prefill_frame.assert_not_called()
+        self.frame_cache_video1.request_committed.assert_not_called()
+        self.frame_cache_video2.request_committed.assert_not_called()
 
-    def test_protected_frame_prefetch_prioritizes_past_when_reverse(self) -> None:
-        """Prefetch order yields frames behind the playhead before frames ahead when reversing."""
-        controller = PlaybackController(
+
+class TestPlaybackControllerGoalDelivery(unittest.TestCase):
+    """Goal-state L2 delivery: paired seek paint, lattice step, modes, placeholders, prefetch."""
+
+    def setUp(self) -> None:
+        self.metadata_30fps = VideoMetadata(
+            file_path=Path("/test/video1.avi"),
+            duration=10.0,
+            fps=30.0,
+            width=1920,
+            height=1080,
+            pixel_format="yuv420p",
+            total_frames=300,
+            time_base=0.001,
+        )
+        self.metadata_24fps = VideoMetadata(
+            file_path=Path("/test/video2.avi"),
+            duration=10.0,
+            fps=24.0,
+            width=1920,
+            height=1080,
+            pixel_format="yuv420p",
+            total_frames=240,
+            time_base=0.001,
+        )
+        self.timeline_controller = TimelineController(self.metadata_30fps, self.metadata_24fps)
+        self.decoder_video1 = MagicMock(spec=VideoDecoder)
+        self.decoder_video1.metadata = self.metadata_30fps
+        self.decoder_video2 = MagicMock(spec=VideoDecoder)
+        self.decoder_video2.metadata = self.metadata_24fps
+        self.frame_cache_video1 = MagicMock(spec=FrameCache)
+        self.frame_cache_video2 = MagicMock(spec=FrameCache)
+        wire_frame_cache_playback_fetch(self.frame_cache_video1, self.frame_cache_video2)
+        self.error_handler = MagicMock(spec=ErrorHandler)
+        self.callbacks: list[tuple[FrameResult, FrameResult]] = []
+
+    def _controller(self, *, with_callback: bool = True, video2: bool = True) -> PlaybackController:
+        return PlaybackController(
             self.timeline_controller,
             self.decoder_video1,
-            self.decoder_video2,
+            self.decoder_video2 if video2 else None,
             self.frame_cache_video1,
             self.frame_cache_video2,
             self.error_handler,
+            frame_callback=(lambda r1, r2, *_: self.callbacks.append((r1, r2))) if with_callback else None,
         )
-        seq = list(controller._generate_protected_frame_sequence(50, self.metadata_30fps, PlaybackDirection.REVERSE))
-        self.assertEqual(seq[0], 50)
-        self.assertEqual(seq[1], 49)
-        self.assertEqual(seq[5], 45)
-        self.assertEqual(seq[6], 51)
 
-    def test_forward_prefetch_order_unchanged(self) -> None:
-        controller = PlaybackController(
-            self.timeline_controller,
-            self.decoder_video1,
-            self.decoder_video2,
-            self.frame_cache_video1,
-            self.frame_cache_video2,
-            self.error_handler,
+    @staticmethod
+    def _result(key: int, *, next_pts: Optional[int] = None, prev_pts: Optional[int] = None) -> FrameResult:
+        return FrameResult(
+            frame=np.zeros((4, 4, 3), dtype=np.uint8),
+            status=FrameRequestStatus.SUCCESS,
+            presentation_key=key,
+            next_presentation_pts=next_pts,
+            prev_presentation_pts=prev_pts,
         )
-        seq = list(controller._generate_protected_frame_sequence(50, self.metadata_30fps, PlaybackDirection.FORWARD))
-        self.assertEqual(seq[0], 50)
-        self.assertEqual(seq[1], 51)
-        self.assertGreater(seq[1], seq[0])
+
+    def test_attach_decoder_called_once_per_cache(self) -> None:
+        self._controller()
+        self.frame_cache_video1.attach_decoder.assert_called_once_with(self.decoder_video1)
+        self.frame_cache_video2.attach_decoder.assert_called_once_with(self.decoder_video2)
+
+    def test_deliver_at_targets_committed_paints_both_panes_once(self) -> None:
+        controller = self._controller()
+        controller.deliver_at_targets(DeliveryMode.COMMITTED, 1000, 2000)
+        self.frame_cache_video1.request_committed.assert_called_once_with(1000, lattice_target=False)
+        self.frame_cache_video2.request_committed.assert_called_once_with(2000, lattice_target=False)
+        self.frame_cache_video1.request_preview.assert_not_called()
+        self.assertEqual(len(self.callbacks), 1)
+
+    def test_deliver_at_targets_preview_uses_request_preview(self) -> None:
+        controller = self._controller()
+        controller.deliver_at_targets(DeliveryMode.PREVIEW, 1000, 2000)
+        self.frame_cache_video1.request_preview.assert_called_once_with(1000)
+        self.frame_cache_video2.request_preview.assert_called_once_with(2000)
+        self.frame_cache_video1.request_committed.assert_not_called()
+
+    def test_deliver_at_targets_single_video_emits_placeholder(self) -> None:
+        controller = self._controller(video2=False)
+        controller.deliver_at_targets(DeliveryMode.COMMITTED, 1000, 2000)
+        self.frame_cache_video1.request_committed.assert_called_once_with(1000, lattice_target=False)
+        self.assertEqual(len(self.callbacks), 1)
+        _, placeholder_v2 = self.callbacks[0]
+        self.assertIsNone(placeholder_v2.frame)
+
+    def test_deliver_at_targets_clamps_negative_target(self) -> None:
+        controller = self._controller()
+        controller.deliver_at_targets(DeliveryMode.COMMITTED, -50, -10)
+        self.frame_cache_video1.request_committed.assert_called_once_with(0, lattice_target=False)
+        self.frame_cache_video2.request_committed.assert_called_once_with(0, lattice_target=False)
+
+    def test_cache_presentation_key_error_routes_to_error_handler(self) -> None:
+        controller = self._controller()
+        cache_error = InvalidPresentationKeyError("target_pts_ticks must be >= 0, got -1")
+        self.frame_cache_video1.request_committed.side_effect = cache_error
+        self.error_handler.handle_error = MagicMock()
+        controller.deliver_at_targets(DeliveryMode.COMMITTED, 1000, 2000)
+        self.error_handler.handle_error.assert_called_once()
+        self.assertIn("video 1", str(self.error_handler.handle_error.call_args[0][0]))
+
+    def test_prefetch_not_submitted_when_stopped(self) -> None:
+        controller = self._controller()
+        controller.deliver_current(DeliveryMode.COMMITTED)
+        self.frame_cache_video1.start_background_prefetch.assert_not_called()
+
+    def test_prefetch_forward_strategy_while_playing_forward(self) -> None:
+        controller = self._controller()
+        self.frame_cache_video1.start_background_prefetch.reset_mock()
+        controller.play_forward()
+        strategy = self.frame_cache_video1.start_background_prefetch.call_args[0][0]
+        self.assertEqual(strategy._mode, PrefillMode.FORWARD)
+
+    def test_prefetch_bidirectional_strategy_while_paused(self) -> None:
+        controller = self._controller()
+        controller.play()
+        controller.pause()
+        self.frame_cache_video1.start_background_prefetch.reset_mock()
+        controller.deliver_current(DeliveryMode.COMMITTED)
+        strategy = self.frame_cache_video1.start_background_prefetch.call_args[0][0]
+        self.assertEqual(strategy._mode, PrefillMode.BIDIRECTIONAL)
+
+    def test_lattice_step_forward_targets_next_presentation_pts(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(1.0)
+        cur = self.timeline_controller.get_resolved_pts_ticks_video1()
+        step = nominal_frame_period_pts_ticks(self.metadata_30fps)
+        next_pts = cur + step
+        controller._last_result_video1 = self._result(cur, next_pts=next_pts)
+        self.frame_cache_video1.request_committed = MagicMock(side_effect=lambda t, **_: self._result(t))
+        self.frame_cache_video2.request_committed = MagicMock(side_effect=lambda t, **_: self._result(t))
+        before_ticks = self.timeline_controller.get_master_position_ticks()
+        controller.frame_step_forward()
+        self.frame_cache_video1.request_committed.assert_called_once_with(next_pts, lattice_target=True)
+        self.assertGreater(self.timeline_controller.get_master_position_ticks(), before_ticks)
+
+    def test_lattice_step_reconciles_master_from_delivered_pts(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(1.0)
+        cur = self.timeline_controller.get_resolved_pts_ticks_video1()
+        delivered = cur + 2 * nominal_frame_period_pts_ticks(self.metadata_30fps)
+        controller._last_result_video1 = self._result(cur, next_pts=cur + 1)
+        self.frame_cache_video1.request_committed = MagicMock(return_value=self._result(delivered))
+        self.frame_cache_video2.request_committed = MagicMock(side_effect=lambda t, **_: self._result(t))
+        controller.frame_step_forward()
+        self.assertEqual(
+            self.timeline_controller.get_master_position_ticks(),
+            self.timeline_controller.master_ticks_from_video1_pts(delivered),
+        )
+
+    def test_step_issues_exactly_one_request_per_stream_acyclic(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(1.0)
+        self.frame_cache_video1.request_committed = MagicMock(side_effect=lambda t, **_: self._result(t))
+        self.frame_cache_video2.request_committed = MagicMock(side_effect=lambda t, **_: self._result(t))
+        controller.frame_step_forward()
+        self.assertEqual(self.frame_cache_video1.request_committed.call_count, 1)
+        self.assertEqual(self.frame_cache_video2.request_committed.call_count, 1)

@@ -1,26 +1,33 @@
 # Sample Data Directory
 
-This directory contains test video files used for unit and integration tests.
+Test video files for unit and integration tests.
 
-## Structure
+## Normative fixtures
 
-Test video files should be organized by format/codec for easy reference:
-- MP4 files (H.264, H.265)
-- MKV files
-- AVI files
-- ProRes files (if available)
+Per **Architecture.md** (§ Media Loading & Metadata, § Decode Engine testability), approved fixture paths match:
+
+`tests/sample_data/file_example_*`
+
+Current normative clips:
+
+| File | Role |
+|------|------|
+| `file_example_AVI_640_800kB_12fps_with_1s_black.mp4` | Primary CFR control (640×360, 12 fps, 1 s black leader) |
+| `file_example_AVI_480_750kB_24fps_with_1s_black.mp4` | Second CFR sample (480×270, 24 fps, 1 s black leader) |
+
+Tests and docs must reference these paths (or future `file_example_*` additions) — not bare `.avi` names unless those files are added to the tree.
+
+## Optional dev inputs
+
+Other filenames (e.g. `demo1_*`) may exist for local experiments. They are **not** normative fixture references until renamed to `file_example_*`.
 
 ## Usage
 
-Test files in this directory are referenced by tests for:
+Referenced by tests for:
+
 - Metadata extraction (`MetadataExtractor`)
 - Frame decoding (`VideoDecoder`)
 - Frame-accurate seeking
-- Error handling for various formats
+- GUI integration / manual suite (`tests/manual_suite/TestSuite.md`)
 
-## File Naming
-
-Use descriptive names that indicate the video properties:
-- `test_1080p_h264_30fps.mp4` - 1080p H.264 at 30fps
-- `test_720p_h265_24fps.mkv` - 720p H.265 at 24fps
-- etc.
+Reference PNG outputs (when generated): `tests/sample_data/reference_frames/<video_stem>/`.

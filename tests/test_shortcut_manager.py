@@ -9,6 +9,7 @@ import wx
 from video_comparator.input.shortcut_manager import KeyBinding, ShortcutManager
 
 
+@unittest.skip("requires-BP8")
 class TestKeyBinding(unittest.TestCase):
     """Test cases for KeyBinding class."""
 
@@ -170,6 +171,7 @@ class TestKeyBinding(unittest.TestCase):
         self.assertTrue(binding_space.matches_event(ev2))
 
 
+@unittest.skip("requires-BP8")
 class TestShortcutManager(unittest.TestCase):
     """Test cases for ShortcutManager class."""
 

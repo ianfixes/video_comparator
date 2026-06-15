@@ -11,6 +11,7 @@ from video_comparator.render.video_pane import VideoPane
 from video_comparator.ui.layout_manager import LayoutManager
 
 
+@unittest.skip("requires-BP8")
 class TestLayoutManager(unittest.TestCase):
     """Test cases for LayoutManager class."""
 

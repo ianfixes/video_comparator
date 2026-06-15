@@ -1,9 +1,15 @@
 """Unit tests for PrefillStrategy classes."""
 
 import unittest
-from typing import Dict, Set
 
-from video_comparator.cache.prefill_strategy import PrefillStrategy, TrivialPrefillStrategy
+from video_comparator.cache.prefill_strategy import (
+    PREFILL_CHUNK_SIZES,
+    PowerOfTwoPrefillStrategy,
+    PrefillMode,
+    PrefillRangeError,
+    PrefillStrategy,
+)
+from video_comparator.sync.presentation_ticks import PtsRange
 
 
 class TestPrefillStrategy(unittest.TestCase):
@@ -15,137 +21,52 @@ class TestPrefillStrategy(unittest.TestCase):
             PrefillStrategy()  # type: ignore
 
 
-class TestTrivialPrefillStrategy(unittest.TestCase):
-    """Test cases for TrivialPrefillStrategy class."""
+class TestPowerOfTwoPrefillStrategy(unittest.TestCase):
+    """Power-of-2 chunked PTS range strategy (Architecture L3)."""
 
-    def test_generate_protected_frames_yields_all_frames(self) -> None:
-        """Test that generate_protected_frames yields all frames in insertion order with duplicates removed."""
-        protected = [3, 1, 2, 5, 4, 3, 2, 1]
-        strategy = TrivialPrefillStrategy(iter(protected))
-        result = list(strategy.generate_protected_frames())
-        # Order: 3,1,2,5,4 with no duplicates and in insertion order
-        # But TrivialPrefillStrategy preserves insertion order, not sorts
-        self.assertEqual(result, [3, 1, 2, 5, 4])
-        self.assertEqual(len(result), len(set(protected)))
+    @staticmethod
+    def _chunk_frame_count(pts_range: PtsRange, step: int) -> int:
+        return (pts_range.end_pts - pts_range.start_pts) // step + 1
 
-    def test_generate_protected_frames_empty_set(self) -> None:
-        """Test generate_protected_frames with empty set."""
-        strategy = TrivialPrefillStrategy(iter([]))
-        result = list(strategy.generate_protected_frames())
+    def test_forward_ranges_grow_in_powers_of_two_from_anchor(self) -> None:
+        strategy = PowerOfTwoPrefillStrategy(anchor_pts=100, nominal_frame_period_pts=1, mode=PrefillMode.FORWARD)
+        ranges = strategy.prefill_ranges()
+        self.assertEqual(ranges[:3], [PtsRange(101, 101), PtsRange(102, 103), PtsRange(104, 107)])
+        self.assertEqual([self._chunk_frame_count(r, 1) for r in ranges], list(PREFILL_CHUNK_SIZES))
 
-        self.assertEqual(result, [])
-        self.assertIsInstance(result, list)
+    def test_forward_first_chunk_starts_at_next_pts_when_known(self) -> None:
+        strategy = PowerOfTwoPrefillStrategy(
+            anchor_pts=100, nominal_frame_period_pts=1, mode=PrefillMode.FORWARD, next_pts=150
+        )
+        self.assertEqual(strategy.prefill_ranges()[0], PtsRange(150, 150))
 
-    def test_generate_protected_frames_large_set(self) -> None:
-        """Test generate_protected_frames with large set of frames."""
-        protected = list(range(1000))
-        strategy = TrivialPrefillStrategy(iter(protected))
-        result = list(strategy.generate_protected_frames())
+    def test_reverse_ranges_go_behind_anchor(self) -> None:
+        strategy = PowerOfTwoPrefillStrategy(anchor_pts=100, nominal_frame_period_pts=1, mode=PrefillMode.REVERSE)
+        ranges = strategy.prefill_ranges()
+        self.assertEqual(ranges[:3], [PtsRange(99, 99), PtsRange(97, 98), PtsRange(93, 96)])
 
-        self.assertEqual(result, list(range(1000)))
-        self.assertEqual(len(result), 1000)
+    def test_reverse_ranges_clamp_at_zero(self) -> None:
+        strategy = PowerOfTwoPrefillStrategy(anchor_pts=2, nominal_frame_period_pts=1, mode=PrefillMode.REVERSE)
+        ranges = strategy.prefill_ranges()
+        for pts_range in ranges:
+            self.assertGreaterEqual(pts_range.start_pts, 0)
+            self.assertGreaterEqual(pts_range.end_pts, 0)
+        self.assertEqual(ranges, [PtsRange(1, 1), PtsRange(0, 0)])
 
-    def test_generate_protected_frames_is_iterator(self) -> None:
-        """Test that generate_protected_frames returns an iterator."""
-        strategy = TrivialPrefillStrategy(iter([1, 2, 3]))
-        generator = strategy.generate_protected_frames()
+    def test_bidirectional_alternates_forward_and_reverse(self) -> None:
+        strategy = PowerOfTwoPrefillStrategy(anchor_pts=100, nominal_frame_period_pts=1, mode=PrefillMode.BIDIRECTIONAL)
+        ranges = strategy.prefill_ranges()
+        self.assertEqual(ranges[:4], [PtsRange(101, 101), PtsRange(99, 99), PtsRange(102, 103), PtsRange(97, 98)])
 
-        self.assertTrue(hasattr(generator, "__iter__"))
-        self.assertTrue(hasattr(generator, "__next__"))
+    def test_unlike_fps_chunk_sizes_respect_stream_step(self) -> None:
+        step = 33
+        strategy = PowerOfTwoPrefillStrategy(
+            anchor_pts=1000, nominal_frame_period_pts=step, mode=PrefillMode.FORWARD, next_pts=1033
+        )
+        ranges = strategy.prefill_ranges()
+        self.assertEqual(ranges[0], PtsRange(1033, 1033))
+        self.assertEqual([self._chunk_frame_count(r, step) for r in ranges], list(PREFILL_CHUNK_SIZES))
 
-        first = next(generator)
-        self.assertEqual(first, 1)
-
-    def test_is_protected_frame_returns_true_for_protected(self) -> None:
-        """Test is_protected_frame returns True for frames in protected set."""
-        protected = [1, 2, 3, 5, 8]
-        strategy = TrivialPrefillStrategy(iter(protected))
-        list(strategy.generate_protected_frames())
-
-        for f in protected:
-            self.assertTrue(strategy.is_protected_frame(f))
-
-    def test_is_protected_frame_returns_false_for_unprotected(self) -> None:
-        """Test is_protected_frame returns False for frames not in protected set."""
-        protected = [1, 2, 3]
-        strategy = TrivialPrefillStrategy(iter(protected))
-        list(strategy.generate_protected_frames())
-
-        self.assertFalse(strategy.is_protected_frame(0))
-        self.assertFalse(strategy.is_protected_frame(4))
-        self.assertFalse(strategy.is_protected_frame(10))
-        self.assertFalse(strategy.is_protected_frame(-1))
-
-    def test_is_protected_frame_empty_set(self) -> None:
-        """Test is_protected_frame with empty protected set."""
-        strategy = TrivialPrefillStrategy(iter([]))
-        list(strategy.generate_protected_frames())
-
-        self.assertFalse(strategy.is_protected_frame(0))
-        self.assertFalse(strategy.is_protected_frame(1))
-        self.assertFalse(strategy.is_protected_frame(100))
-
-    def test_is_protected_frame_consistency_with_generator(self) -> None:
-        """Test that is_protected_frame is consistent with generate_protected_frames."""
-        protected = [10, 20, 30, 40, 50]
-        strategy = TrivialPrefillStrategy(iter(protected))
-        protected_set = set(strategy.generate_protected_frames())
-
-        for frame_num in range(100):
-            expected = frame_num in protected_set
-            actual = strategy.is_protected_frame(frame_num)
-            self.assertEqual(actual, expected, f"Frame {frame_num} should have protection={expected}")
-
-    def test_cacheable_frame_count_tracks_consumed_frames(self) -> None:
-        """Test that cacheable_frame_count tracks how many frames were consumed."""
-        strategy = TrivialPrefillStrategy(iter([1, 2, 3, 4, 5]))
-        self.assertIsNone(strategy.cacheable_frame_count)
-
-        generator = strategy.generate_protected_frames()
-        frame1 = next(generator)
-        self.assertEqual(strategy.cacheable_frame_count, 1)
-        self.assertEqual(frame1, 1)
-
-        frame2 = next(generator)
-        self.assertEqual(strategy.cacheable_frame_count, 2)
-        self.assertEqual(frame2, 2)
-
-        remaining = list(generator)
-        self.assertEqual(strategy.cacheable_frame_count, 5)
-        self.assertEqual(remaining, [3, 4, 5])
-
-    def test_protected_frames_returns_consumed_frames(self) -> None:
-        """Test that protected_frames returns the frames up to the consumed count."""
-        strategy = TrivialPrefillStrategy(iter([1, 2, 3, 4, 5]))
-        list(strategy.generate_protected_frames())
-
-        protected = strategy.protected_frames()
-        # Per ABC, protected_frames() returns dict of frames as keys (ordered)
-        self.assertEqual(list(protected.keys()), [1, 2, 3, 4, 5])
-        self.assertEqual(len(protected), 5)
-
-    def test_protected_frames_raises_error_if_not_generated(self) -> None:
-        """Test that protected_frames raises error if generate_protected_frames not called."""
-        strategy = TrivialPrefillStrategy(iter([1, 2, 3]))
-
-        with self.assertRaises(PrefillStrategy.FramesNotGeneratedError):
-            strategy.protected_frames()
-
-        with self.assertRaises(PrefillStrategy.FramesNotGeneratedError):
-            strategy.is_protected_frame(1)
-
-    def test_protected_frames_respects_cache_capacity_limit(self) -> None:
-        """Test that protected_frames only includes frames up to cache capacity (first N frames iterated)."""
-        strategy = TrivialPrefillStrategy(iter(range(100)))
-        generator = strategy.generate_protected_frames()
-
-        consumed = []
-        for i, frame_num in enumerate(generator):
-            consumed.append(frame_num)
-            if i >= 4:
-                break
-
-        protected = strategy.protected_frames()
-        # Again, per ABC, dict keys, insertion order
-        self.assertEqual(len(protected), 5)
-        self.assertEqual(list(protected.keys()), list(range(5)))
+    def test_non_positive_frame_period_raises(self) -> None:
+        with self.assertRaises(PrefillRangeError):
+            PowerOfTwoPrefillStrategy(anchor_pts=0, nominal_frame_period_pts=0, mode=PrefillMode.FORWARD)

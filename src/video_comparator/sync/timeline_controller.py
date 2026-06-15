@@ -1,15 +1,34 @@
 """Timeline and synchronization controller.
 
 Responsibilities:
-- Single source of truth for playback position and per-video sync offsets
-- All seeks/steps go through this controller
-- Converts between wall-clock, timestamps, and frame indices
-- Provides resolved target frame/time to consumers
+- Single source of truth for master position **T** and sync offset **Δ** (integer nanosecond ticks)
+- Resolves per-video presentation instants for decode/scheduling
+
+API tiers:
+- **Scheduling (authoritative):** ``get_master_position_ticks``, ``set_master_position_ticks``,
+  ``get_sync_offset_ticks``, ``set_sync_offset_ticks``, ``adjust_sync_offset_ticks``,
+  ``advance_master_by_frame_period``, ``step_target_pts_video1``,
+  ``propagate_master_from_video1_pts``, ``reconcile_master_from_video1_pts``,
+  ``master_ticks_from_video1_pts``, ``get_resolved_time_video*``,
+  ``get_resolved_pts_ticks_video*``, ``get_target_pts_ticks``, ``get_effective_range_ticks``.
+  Downstream decode/cache must use resolved PTS ticks or times from these APIs only.
+- **UI boundary:** ``current_position`` / ``set_position`` (float seconds), ``sync_offset_frames``,
+  ``increment_sync_offset`` / ``decrement_sync_offset`` / ``set_sync_offset`` (frame-labeled nudges
+  at the **video 1** nominal rate, converted to tick **Δ** once).
 """
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 from video_comparator.media.video_metadata import VideoMetadata
+from video_comparator.sync.presentation_ticks import (
+    presentation_pts_ticks_from_seconds,
+    presentation_seconds_from_pts_ticks,
+)
+from video_comparator.sync.timeline_ticks import (
+    frame_period_master_ticks,
+    master_ticks_to_seconds,
+    seconds_to_master_ticks,
+)
 
 
 class TimelineError(Exception):
@@ -17,205 +36,219 @@ class TimelineError(Exception):
 
 
 class InvalidPositionError(TimelineError):
-    """Raised when a position is invalid or out of range."""
+    """Raised when a position is invalid (malformed or otherwise unusable)."""
 
 
-class OutOfRangeError(TimelineError):
-    """Raised when a position or frame is out of the valid range."""
+class OutOfRangeError(InvalidPositionError):
+    """Raised when a position lies outside the effective navigable range.
+
+    Subclasses :class:`InvalidPositionError` so callers may catch either the specific
+    out-of-range case or the broader invalid-position category.
+    """
 
 
 class TimelineController:
-    """Manages timeline position and synchronization offsets."""
+    """Manages master timeline **T**, sync offset **Δ**, and per-video resolved instants.
+
+    See module docstring for scheduling vs legacy display APIs.
+    """
 
     def __init__(
         self,
         metadata_video1: VideoMetadata,
         metadata_video2: VideoMetadata,
     ) -> None:
-        """Initialize timeline controller with metadata for both videos.
-
-        Args:
-            metadata_video1: Metadata for the first video
-            metadata_video2: Metadata for the second video
-        """
+        """Initialize timeline controller with metadata for both videos."""
         self.metadata_video1: VideoMetadata = metadata_video1
         self.metadata_video2: VideoMetadata = metadata_video2
-        self.current_position: float = 0.0  # Timeline position in seconds
-        self.sync_offset_frames: int = 0  # Offset for video2 in frames (can be negative)
+        self._master_position_ticks: int = 0
+        self._sync_offset_ticks: int = 0
 
-    def frame_to_time_video1(self, frame_index: int) -> float:
-        """Convert frame index to timestamp for video 1.
+    @property
+    def current_position(self) -> float:
+        """Master timeline position in seconds (UI shim)."""
+        return master_ticks_to_seconds(self._master_position_ticks)
 
-        Args:
-            frame_index: Frame index (0-based)
+    @current_position.setter
+    def current_position(self, timestamp: float) -> None:
+        self.set_position(timestamp)
 
-        Returns:
-            Timestamp in seconds
+    @property
+    def sync_offset_frames(self) -> int:
+        """UI shim: **Δ** in **video 1** nominal frame units (authoritative value is tick **Δ**)."""
+        period = frame_period_master_ticks(self.metadata_video1)
+        if period <= 0:
+            return 0
+        return self._sync_offset_ticks // period
+
+    @sync_offset_frames.setter
+    def sync_offset_frames(self, offset_frames: int) -> None:
+        self.set_sync_offset(offset_frames)
+
+    def get_master_position_ticks(self) -> int:
+        """Authoritative master timeline position **T** (nanosecond ticks)."""
+        return self._master_position_ticks
+
+    def get_sync_offset_ticks(self) -> int:
+        """Authoritative sync offset **Δ** (nanosecond ticks)."""
+        return self._sync_offset_ticks
+
+    def set_master_position_ticks(self, ticks: int) -> None:
+        """Set master position from integer ticks (clamped to effective range)."""
+        min_ticks, max_ticks = self.get_effective_range_ticks()
+        if ticks < min_ticks or ticks > max_ticks:
+            raise OutOfRangeError(f"Position ticks {ticks} out of range [{min_ticks}, {max_ticks}]")
+        self._master_position_ticks = ticks
+
+    def set_sync_offset_ticks(self, offset_ticks: int) -> None:
+        """Set sync offset **Δ** in master ticks."""
+        self._sync_offset_ticks = offset_ticks
+
+    def adjust_sync_offset_ticks(self, delta_ticks: int) -> None:
+        """Adjust **Δ** by ``delta_ticks``."""
+        self._sync_offset_ticks += delta_ticks
+
+    def _clamp_to_effective_range(self, ticks: int) -> int:
+        """Clamp ``ticks`` to the effective navigable master range."""
+        min_ticks, max_ticks = self.get_effective_range_ticks()
+        return max(min_ticks, min(max_ticks, ticks))
+
+    def advance_master_by_frame_period(self, *, reverse: bool = False) -> None:
+        """Step **T** by one reference frame period (video 1 nominal rate)."""
+        delta = frame_period_master_ticks(self.metadata_video1)
+        if reverse:
+            delta = -delta
+        self._master_position_ticks = self._clamp_to_effective_range(self._master_position_ticks + delta)
+
+    def master_ticks_from_video1_pts(self, pts_ticks: int) -> int:
+        """Master ticks **T** corresponding to a video 1 stream PTS (PTS-first step mapping)."""
+        seconds = presentation_seconds_from_pts_ticks(
+            pts_ticks,
+            self.metadata_video1,
+            stream_start_pts=self.metadata_video1.stream_start_pts,
+        )
+        return seconds_to_master_ticks(seconds)
+
+    def step_target_pts_video1(
+        self,
+        *,
+        reverse: bool = False,
+        next_pts: Optional[int] = None,
+        prev_pts: Optional[int] = None,
+    ) -> int:
+        """Lattice-led video 1 target PTS for one frame step.
+
+        Uses the delivered lattice neighbour (``next_pts`` forward, ``prev_pts`` backward) when
+        known; otherwise falls back to advancing **T** by ±1 video 1 nominal frame period and
+        mapping that instant to video 1 PTS.
         """
-        return frame_index / self.metadata_video1.fps
+        neighbour = prev_pts if reverse else next_pts
+        if neighbour is not None:
+            return neighbour
+        delta = frame_period_master_ticks(self.metadata_video1)
+        if reverse:
+            delta = -delta
+        fallback_ticks = self._clamp_to_effective_range(self._master_position_ticks + delta)
+        return presentation_pts_ticks_from_seconds(
+            master_ticks_to_seconds(fallback_ticks),
+            self.metadata_video1,
+            stream_start_pts=self.metadata_video1.stream_start_pts,
+        )
 
-    def frame_to_time_video2(self, frame_index: int) -> float:
-        """Convert frame index to timestamp for video 2, accounting for sync offset.
+    def propagate_master_from_video1_pts(self, target_pts_v1: int) -> None:
+        """Set master **T** from a chosen video 1 target PTS (clamped to the effective range)."""
+        self._master_position_ticks = self._clamp_to_effective_range(self.master_ticks_from_video1_pts(target_pts_v1))
 
-        Args:
-            frame_index: Frame index (0-based)
-
-        Returns:
-            Timestamp in seconds
-        """
-        adjusted_frame = frame_index - self.sync_offset_frames
-        return adjusted_frame / self.metadata_video2.fps
-
-    def time_to_frame_video1(self, timestamp: float) -> int:
-        """Convert timestamp to frame index for video 1.
-
-        Args:
-            timestamp: Timestamp in seconds
-
-        Returns:
-            Frame index (0-based)
-        """
-        frame = int(timestamp * self.metadata_video1.fps)
-        return max(0, min(frame, self.metadata_video1.total_frames - 1))
-
-    def time_to_frame_video2(self, timestamp: float) -> int:
-        """Convert timestamp to frame index for video 2, accounting for sync offset.
-
-        Args:
-            timestamp: Timestamp in seconds
-
-        Returns:
-            Frame index (0-based)
-        """
-        frame = int(timestamp * self.metadata_video2.fps) + self.sync_offset_frames
-        return max(0, min(frame, self.metadata_video2.total_frames - 1))
+    def reconcile_master_from_video1_pts(self, delivered_pts_v1: int) -> None:
+        """Reconcile master **T** once from video 1's delivered PTS, only when it differs from **T**."""
+        ticks = self._clamp_to_effective_range(self.master_ticks_from_video1_pts(delivered_pts_v1))
+        if ticks != self._master_position_ticks:
+            self._master_position_ticks = ticks
 
     def get_effective_range(self) -> Tuple[float, float]:
-        """Get the effective timeline range accounting for sync offsets.
+        """Effective navigable master range in seconds (UI boundary).
 
-        The range represents the maximum navigable timeline positions. When sync offsets
-        are present, the range may extend beyond the shorter video's duration to cover
-        the full overlap region. When only one video is loaded (other has duration 0),
-        the range is that video's duration.
-
-        Returns:
-            Tuple of (min_position, max_position) in seconds
+        Clamps **T** so both resolved instants stay in range: video 1 needs ``0 ≤ T ≤ d1`` and
+        video 2 needs ``0 ≤ T + Δ ≤ d2`` (Spec *Comparison clock* overlap). With offset Δ this is
+        ``[max(0, -Δ), min(d1, d2 - Δ)]``. When a video is not loaded (duration 0), sync is disabled
+        and the range spans the loaded video.
         """
         d1 = self.metadata_video1.duration
         d2 = self.metadata_video2.duration
-        min_position = 0.0
 
         if d1 <= 0 or d2 <= 0:
-            max_position = max(d1, d2)
-            return (min_position, max_position)
+            return (0.0, max(d1, d2))
 
-        offset_time = self.sync_offset_frames / self.metadata_video2.fps
-        if self.sync_offset_frames < 0:
-            max_pos_video2 = d2 - offset_time
-            max_position = max(d1, max_pos_video2)
-        elif self.sync_offset_frames > 0:
-            max_position = min(d1, d2 - offset_time)
-        else:
-            max_position = min(d1, d2)
-
+        offset_seconds = master_ticks_to_seconds(self._sync_offset_ticks)
+        min_position = max(0.0, -offset_seconds)
+        max_position = max(min_position, min(d1, d2 - offset_seconds))
         return (min_position, max_position)
 
+    def get_effective_range_ticks(self) -> Tuple[int, int]:
+        """Effective navigable master range in master ticks."""
+        min_s, max_s = self.get_effective_range()
+        return seconds_to_master_ticks(min_s), seconds_to_master_ticks(max_s)
+
     def set_position(self, timestamp: float) -> None:
-        """Set the current timeline position.
-
-        Args:
-            timestamp: Timestamp in seconds
-
-        Raises:
-            InvalidPositionError: If timestamp is out of valid range
-        """
+        """Set master timeline position from UI seconds."""
         min_position, max_position = self.get_effective_range()
         if timestamp < min_position or timestamp > max_position:
-            raise InvalidPositionError(f"Position {timestamp} out of range [{min_position}, {max_position}]")
-        self.current_position = timestamp
+            raise OutOfRangeError(f"Position {timestamp} out of range [{min_position}, {max_position}]")
+        self._master_position_ticks = seconds_to_master_ticks(timestamp)
 
     def set_metadata_video1(self, metadata: VideoMetadata) -> None:
-        """Set metadata for video 1 (e.g. after loading a file).
-
-        Args:
-            metadata: VideoMetadata for the first video
-        """
         self.metadata_video1 = metadata
 
     def set_metadata_video2(self, metadata: VideoMetadata) -> None:
-        """Set metadata for video 2 (e.g. after loading a file).
-
-        Args:
-            metadata: VideoMetadata for the second video
-        """
         self.metadata_video2 = metadata
 
     def set_sync_offset(self, offset_frames: int) -> None:
-        """Set the sync offset for video 2.
-
-        Args:
-            offset_frames: Offset in frames (can be negative)
-        """
-        self.sync_offset_frames = offset_frames
+        """Set **Δ** from a frame count at **video 1**'s nominal rate (converted to ticks once)."""
+        period = frame_period_master_ticks(self.metadata_video1)
+        self._sync_offset_ticks = offset_frames * period
 
     def clamp_current_position_to_effective_range(self) -> None:
-        """Clamp ``current_position`` to ``get_effective_range()`` (no exception)."""
-        min_position, max_position = self.get_effective_range()
-        self.current_position = max(min_position, min(self.current_position, max_position))
+        self._master_position_ticks = self._clamp_to_effective_range(self._master_position_ticks)
 
     def increment_sync_offset(self) -> None:
-        """Increment the sync offset for video 2 by one frame."""
-        self.sync_offset_frames += 1
+        """Nudge **Δ** forward by one frame period at **video 1**'s nominal rate."""
+        self._sync_offset_ticks += frame_period_master_ticks(self.metadata_video1)
 
     def decrement_sync_offset(self) -> None:
-        """Decrement the sync offset for video 2 by one frame."""
-        self.sync_offset_frames -= 1
-
-    def get_resolved_frame_video1(self) -> int:
-        """Get the resolved frame index for video 1 at current position.
-
-        Returns:
-            Frame index (0-based)
-        """
-        return self.time_to_frame_video1(self.current_position)
-
-    def get_resolved_frame_video2(self) -> int:
-        """Get the resolved frame index for video 2 at current position.
-
-        Returns:
-            Frame index (0-based)
-        """
-        return self.time_to_frame_video2(self.current_position)
+        """Nudge **Δ** backward by one frame period at **video 1**'s nominal rate."""
+        self._sync_offset_ticks -= frame_period_master_ticks(self.metadata_video1)
 
     def get_resolved_time_video1(self) -> float:
-        """Get the resolved timestamp for video 1 at current position.
-
-        Returns:
-            Timestamp in seconds
-        """
-        return self.current_position
+        """Resolved presentation time for video 1 (= **T**)."""
+        return master_ticks_to_seconds(self._master_position_ticks)
 
     def get_resolved_time_video2(self) -> float:
-        """Get the resolved timestamp for video 2 at current position.
+        """Resolved presentation time for video 2 (= **T + Δ**)."""
+        return master_ticks_to_seconds(self._master_position_ticks + self._sync_offset_ticks)
 
-        Returns:
-            Timestamp in seconds
+    def get_resolved_pts_ticks_video1(self) -> int:
+        """Scheduling: stream PTS ticks for video 1 at resolved instant **T**."""
+        return presentation_pts_ticks_from_seconds(
+            self.get_resolved_time_video1(),
+            self.metadata_video1,
+            stream_start_pts=self.metadata_video1.stream_start_pts,
+        )
+
+    def get_resolved_pts_ticks_video2(self) -> int:
+        """Scheduling: stream PTS ticks for video 2 at resolved instant **T + Δ**."""
+        return presentation_pts_ticks_from_seconds(
+            self.get_resolved_time_video2(),
+            self.metadata_video2,
+            stream_start_pts=self.metadata_video2.stream_start_pts,
+        )
+
+    def get_target_pts_ticks(self) -> Tuple[int, int]:
+        """Scheduling: per-stream PTS targets ``(target_pts_v1, target_pts_v2)`` for current (**T**, **Δ**).
+
+        Single derivation point so ``PlaybackController`` never re-maps PTS targets itself
+        (Architecture *Layer 1*; video 1 at **T**, video 2 at **T + Δ**).
         """
-        frame = self.get_resolved_frame_video2()
-        return self.frame_to_time_video2(frame)
-
-    def get_resolved_frames(self) -> Tuple[int, int]:
-        """Get resolved frame indices for both videos.
-
-        Returns:
-            Tuple of (frame_video1, frame_video2)
-        """
-        return (self.get_resolved_frame_video1(), self.get_resolved_frame_video2())
+        return (self.get_resolved_pts_ticks_video1(), self.get_resolved_pts_ticks_video2())
 
     def get_resolved_times(self) -> Tuple[float, float]:
-        """Get resolved timestamps for both videos.
-
-        Returns:
-            Tuple of (time_video1, time_video2)
-        """
         return (self.get_resolved_time_video1(), self.get_resolved_time_video2())

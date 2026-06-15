@@ -600,6 +600,25 @@ Specification.md defines product behaviour; *Layered position and delivery model
 
 **Scrub release:** `deliver_at_targets` (committed) runs `fill_kds` for **frame-accurate** pictures at slider PTS; **paired paint**; then `prefetch_ranges` per **playback state** (bidirectional ± if **PAUSED**).
 
+### Stream anchor priming (L3)
+
+When Layer 1 maps **T = 0** (or Stop / load) to `target_pts_ticks == metadata.stream_start_pts`, the committed inequality rule can fail on the first decode: `stream_start_pts` is often **below** the first real presentation PTS in the file (e.g. anchor 0, first picture at PTS 1). That is a scheduling-vs-lattice gap, not a KDS bug.
+
+**Trigger (all must hold):**
+
+| Condition | Meaning |
+|-----------|---------|
+| `target_pts_ticks == stream_start_pts` | Stream-open anchor only — not arbitrary mid-timeline PTS |
+| After `fill_kds` (committed) or `seek_to_keyframe` insert (preview) | Immediate segment from that request |
+| No floor | `_best_cached_presentation_key_at_or_before(target)` is `None` |
+| Cache non-empty | At least one picture from that segment |
+| Anchor not already keyed | `stream_start_pts` not already in cache |
+| `min(cached PTS) > stream_start_pts` | Real pictures start strictly above the anchor |
+
+**Action (`FrameCache._maybe_insert_stream_anchor_shim`):** `put(stream_start_pts, copy of raster at min PTS, presentation_time_seconds=0.0)`. Lattice: `prev=None`, `next=min real PTS`.
+
+**Non-goals:** Does not change floor selection for targets between sparse lattice points; does not synthesize when fill returns zero pictures; does not apply when the user seeks to a non-anchor PTS that happens to sit below all cached pictures (those remain `OUT_OF_RANGE`).
+
 ## Subsystems
 
 Legacy numbered sections below retain full detail; **pipeline layer** is the authoritative index. Read in **verification order** when building or testing incrementally.

@@ -495,6 +495,27 @@ class VideoPane(wx.Panel):
             return line
         return f"{line} ({cls._format_file_size(size_bytes)})"
 
+    def get_overlay_lines(self) -> list[str]:
+        """Return overlay text lines as shown on the pane (for REPL ``info`` and tests)."""
+        if self.metadata is None:
+            return ["(no video loaded)"]
+        lines: list[str] = []
+        if self.metadata.file_path is not None:
+            file_line = self._build_file_overlay_line(self.metadata.file_path)
+            if file_line is not None:
+                lines.append(file_line)
+        display_width, display_height = self.metadata.display_dimensions
+        if (display_width, display_height) == self.metadata.dimensions:
+            lines.append(f"Dimensions: {self.metadata.width}x{self.metadata.height} @ {self.metadata.fps:.3f} fps")
+        else:
+            lines.append(
+                f"Dimensions: {self.metadata.width}x{self.metadata.height} "
+                f"(display {display_width}x{display_height}) @ {self.metadata.fps:.3f} fps"
+            )
+        lines.append(f"Time: {self.current_time:.3f}s / Frame: {self.current_frame_index}")
+        lines.append(f"Zoom: {self.zoom_level:.2f}x")
+        return lines
+
     def _draw_overlays(self, dc: wx.DC, width: int, height: int) -> None:
         """Draw overlay information (filename, dimensions, time/frame, zoom level).
 
@@ -509,23 +530,7 @@ class VideoPane(wx.Panel):
         dc.SetTextForeground(wx.Colour(255, 255, 255))
         dc.SetFont(wx.Font(10, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
 
-        overlay_lines = []
-        if self.metadata.file_path is not None:
-            file_line = self._build_file_overlay_line(self.metadata.file_path)
-            if file_line is not None:
-                overlay_lines.append(file_line)
-        display_width, display_height = self.metadata.display_dimensions
-        if (display_width, display_height) == self.metadata.dimensions:
-            overlay_lines.append(
-                f"Dimensions: {self.metadata.width}x{self.metadata.height} @ {self.metadata.fps:.3f} fps"
-            )
-        else:
-            overlay_lines.append(
-                f"Dimensions: {self.metadata.width}x{self.metadata.height} "
-                f"(display {display_width}x{display_height}) @ {self.metadata.fps:.3f} fps"
-            )
-        overlay_lines.append(f"Time: {self.current_time:.3f}s / Frame: {self.current_frame_index}")
-        overlay_lines.append(f"Zoom: {self.zoom_level:.2f}x")
+        overlay_lines = self.get_overlay_lines()
 
         y_offset = 5
         for line in overlay_lines:
@@ -622,6 +627,12 @@ class VideoPane(wx.Panel):
         """
         self.display_size = size
         self.Refresh()
+
+    def get_committed_frame_index(self) -> Optional[int]:
+        """Committed overlay frame index for the picture on screen, or None if unknown."""
+        if self.metadata is None or self.current_frame is None:
+            return None
+        return self.current_frame_index
 
     def set_playback_info(self, time: float, frame_index: int) -> None:
         """Set current playback time and frame index for overlay display.

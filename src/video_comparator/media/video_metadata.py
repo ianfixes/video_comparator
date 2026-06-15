@@ -37,6 +37,7 @@ class VideoMetadata:
     pixel_format: str
     total_frames: int
     time_base: float
+    stream_start_pts: int = 0
     sample_aspect_ratio_num: int = 1
     sample_aspect_ratio_den: int = 1
 
@@ -163,6 +164,10 @@ class VideoMetadata:
             if height is None or height <= 0:
                 raise ValueError(f"Invalid video height: {height}")
 
+            stream_start_pts = 0
+            if video_stream.start_time is not None:
+                stream_start_pts = int(video_stream.start_time)
+
             return cls(
                 file_path=file_path,
                 duration=duration_seconds,
@@ -172,6 +177,7 @@ class VideoMetadata:
                 pixel_format=pixel_format,
                 total_frames=total_frames,
                 time_base=time_base,
+                stream_start_pts=stream_start_pts,
                 sample_aspect_ratio_num=sample_aspect_ratio_num,
                 sample_aspect_ratio_den=sample_aspect_ratio_den,
             )

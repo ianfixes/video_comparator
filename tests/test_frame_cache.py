@@ -1,35 +1,35 @@
 """Unit tests for FrameCache."""
 
+import threading
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import numpy as np
 
-from video_comparator.cache.frame_cache import FrameCache
-from video_comparator.decode.video_decoder import DecodeOperationResult, VideoDecoder
+from video_comparator.cache.frame_cache import CacheCapacityError, FrameCache, InvalidPresentationKeyError
+from video_comparator.cache.prefill_strategy import PowerOfTwoPrefillStrategy, PrefillMode
+from video_comparator.common.types import FrameRequestStatus
+from video_comparator.decode.video_decoder import DecodedPicture, VideoDecoder
 
 
 class TestFrameCache(unittest.TestCase):
-    """Tests for decoder/cache integration and cache bookkeeping."""
+    """Cache storage and eviction bookkeeping (decoder-independent)."""
 
-    def test_decode_operation_frames_inserted_by_cache_once(self) -> None:
-        """FrameCache should insert decoded intermediates and target frames."""
+    def test_get_by_presentation_key_returns_defensive_copy(self) -> None:
+        """Primary cache API is presentation_key; get returns a defensive copy."""
         frame_cache = FrameCache(max_memory_mb=10)
-        decoder = MagicMock(spec=VideoDecoder)
-        frame_a = np.zeros((2, 2, 3), dtype=np.uint8)
-        frame_b = np.ones((2, 2, 3), dtype=np.uint8)
-        decoder.decode_frame_operation.return_value = DecodeOperationResult(
-            requested_frame=frame_b,
-            decoded_frames=[(4, frame_a), (5, frame_b)],
-        )
+        frame = np.ones((4, 4, 3), dtype=np.uint8)
+        frame_cache.put(9001, frame, presentation_time_seconds=1.25)
 
-        status, error = frame_cache._attempt_to_cache_frame(5, decoder)
-
-        self.assertIsNone(error)
-        self.assertTrue(frame_cache.has_frame(4))
-        self.assertTrue(frame_cache.has_frame(5))
-        self.assertEqual(status.name, "SUCCESS")
-        decoder.decode_frame_operation.assert_called_once_with(5)
+        cached = frame_cache.get(9001)
+        assert cached is not None
+        np.testing.assert_array_equal(cached, frame)
+        cached[0, 0, 0] = 0
+        again = frame_cache.get(9001)
+        assert again is not None
+        np.testing.assert_array_equal(again, frame)
 
     def test_cache_size_tracks_insertion_and_eviction_incrementally(self) -> None:
         """cache_size should reflect insertions and evictions correctly."""
@@ -37,13 +37,402 @@ class TestFrameCache(unittest.TestCase):
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
         frame_bytes = frame.nbytes
 
-        frame_cache.put(0, frame)
+        frame_cache.put(100, frame)
         self.assertEqual(frame_cache.cache_size(), frame_bytes)
 
-        frame_cache.put(1, frame)
+        frame_cache.put(200, frame)
         self.assertEqual(frame_cache.cache_size(), frame_bytes * 2)
 
         for idx in range(2, 80):
-            frame_cache.put(idx, frame)
+            frame_cache.put(300 + idx, frame)
 
         self.assertLessEqual(frame_cache.cache_size(), frame_cache.max_memory_bytes)
+
+    def test_protected_presentation_keys_survive_lru_before_unprotected(self) -> None:
+        """Strategy-protected keys should not be evicted while unprotected surplus entries exist."""
+        frame_cache = FrameCache(max_memory_mb=1)
+        frame = np.zeros((90, 90, 3), dtype=np.uint8)
+        frame_cache._protected_presentation_keys = [100, 200]
+        frame_cache._protected_presentation_keys_set = {100, 200}
+        frame_cache.put(100, frame)
+        frame_cache.put(200, frame)
+        for surplus_key in range(300, 380):
+            frame_cache.put(surplus_key, frame)
+        self.assertTrue(frame_cache.has_presentation_key(100))
+        self.assertTrue(frame_cache.has_presentation_key(200))
+        self.assertFalse(frame_cache.has_presentation_key(300))
+
+
+class TestFrameCacheKDSRequests(unittest.TestCase):
+    """Goal-state L3 KDS request service: request_committed / request_preview / prefetch_ranges."""
+
+    @staticmethod
+    def _kds_decoder() -> MagicMock:
+        decoder = MagicMock(spec=VideoDecoder)
+        decoder.metadata = MagicMock(total_frames=100, time_base=0.001, stream_start_pts=0, fps=30.0, duration=10.0)
+        return decoder
+
+    @staticmethod
+    def _picture(pts: int, fill: int) -> DecodedPicture:
+        return DecodedPicture(
+            presentation_key=pts,
+            frame=np.full((2, 2, 3), fill, dtype=np.uint8),
+            presentation_time_seconds=pts * 0.001,
+        )
+
+    def _committed_decoder(self) -> MagicMock:
+        """Decoder whose single KDS covers PTS 0,1,2 with the next keyframe far ahead."""
+        decoder = self._kds_decoder()
+        decoder.fill_kds.return_value = [self._picture(0, 0), self._picture(1, 1), self._picture(2, 2)]
+        decoder.has_more_kds.return_value = True
+        decoder.next_kds_start_pts.return_value = 100
+        return decoder
+
+    def test_request_committed_returns_floor_with_lattice_neighbours(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._committed_decoder()
+        cache.attach_decoder(decoder)
+
+        result = cache.request_committed(1)
+
+        self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
+        self.assertEqual(result.presentation_key, 1)
+        self.assertEqual(result.prev_presentation_pts, 0)
+        self.assertEqual(result.next_presentation_pts, 2)
+        assert result.frame is not None
+        np.testing.assert_array_equal(result.frame, np.full((2, 2, 3), 1, dtype=np.uint8))
+        self.assertEqual(result.presentation_ordinal, 1)
+        decoder.fill_kds.assert_called_once_with(1, start_pts=1)
+
+    def test_request_committed_selection_is_floor_when_target_between_pictures(self) -> None:
+        """A target with no exact PTS returns the last cached picture with PTS <= target."""
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._kds_decoder()
+        decoder.fill_kds.return_value = [self._picture(0, 0), self._picture(2, 2), self._picture(4, 4)]
+        decoder.has_more_kds.return_value = True
+        decoder.next_kds_start_pts.return_value = 100
+        cache.attach_decoder(decoder)
+
+        result = cache.request_committed(3)  # lattice {0,2,4}; floor(3) == 2
+        self.assertEqual(result.presentation_key, 2)
+        self.assertEqual(result.prev_presentation_pts, 0)
+        self.assertEqual(result.next_presentation_pts, 4)
+
+    def test_second_committed_request_is_cache_only(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._committed_decoder()
+        cache.attach_decoder(decoder)
+
+        cache.request_committed(2)
+        again = cache.request_committed(1)
+
+        self.assertEqual(again.presentation_key, 1)
+        decoder.fill_kds.assert_called_once()
+
+    def test_backward_committed_request_served_from_cache(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._committed_decoder()
+        cache.attach_decoder(decoder)
+
+        cache.request_committed(2)
+        backward = cache.request_committed(0)
+
+        self.assertEqual(backward.presentation_key, 0)
+        self.assertIsNone(backward.prev_presentation_pts)
+        self.assertEqual(backward.next_presentation_pts, 1)
+        decoder.fill_kds.assert_called_once()
+
+    def test_request_preview_is_keyframes_only(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._kds_decoder()
+        decoder.seek_to_keyframe.return_value = self._picture(0, 7)
+        cache.attach_decoder(decoder)
+
+        result = cache.request_preview(40)
+
+        self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
+        self.assertEqual(result.presentation_key, 0)
+        decoder.seek_to_keyframe.assert_called_once_with(40)
+        decoder.fill_kds.assert_not_called()
+
+    def test_prefetch_ranges_fills_strategy_ranges(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._kds_decoder()
+        decoder.cover_pts_range.side_effect = lambda start, end: [
+            self._picture(pts, pts % 256) for pts in range(start, end + 1)
+        ]
+        strategy = PowerOfTwoPrefillStrategy(
+            anchor_pts=0, nominal_frame_period_pts=1, mode=PrefillMode.FORWARD, next_pts=1
+        )
+
+        cache.prefetch_ranges(strategy, decoder)
+
+        for pts in (1, 2, 3, 4):
+            self.assertTrue(cache.has_presentation_key(pts))
+        self.assertEqual(decoder.cover_pts_range.call_count, len(strategy.prefill_ranges()))
+
+    def test_prefetch_ranges_honors_cancellation(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._kds_decoder()
+        strategy = PowerOfTwoPrefillStrategy(anchor_pts=0, nominal_frame_period_pts=1, mode=PrefillMode.FORWARD)
+        cache._cancellation_event.set()
+
+        cache.prefetch_ranges(strategy, decoder)
+
+        decoder.cover_pts_range.assert_not_called()
+
+    def test_capacity_floor_tracks_largest_gop(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._committed_decoder()  # KDS of 3 pictures
+        cache.attach_decoder(decoder)
+
+        cache.request_committed(2)
+
+        self.assertEqual(cache.capacity_floor_frames(), 5)  # ceil(1.5 * 3)
+        self.assertEqual(cache.capacity_target_frames(), 6)  # ceil(2.0 * 3)
+
+    def test_negative_target_raises_invalid_presentation_key(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        cache.attach_decoder(self._committed_decoder())
+        with self.assertRaises(InvalidPresentationKeyError):
+            cache.request_committed(-1)
+        with self.assertRaises(InvalidPresentationKeyError):
+            cache.request_preview(-1)
+
+    def test_request_without_attached_decoder_raises(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        with self.assertRaises(CacheCapacityError):
+            cache.request_committed(0)
+
+    def test_start_background_prefetch_runs_on_worker_thread(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._kds_decoder()
+        started = threading.Event()
+        worker_ids: list[int] = []
+
+        def slow_cover(start: int, end: int) -> list[DecodedPicture]:
+            worker_ids.append(threading.get_ident())
+            started.set()
+            time.sleep(0.05)
+            return [self._picture(start, start % 256)]
+
+        decoder.cover_pts_range.side_effect = slow_cover
+        strategy = PowerOfTwoPrefillStrategy(anchor_pts=0, nominal_frame_period_pts=1, mode=PrefillMode.FORWARD)
+
+        cache.start_background_prefetch(strategy, decoder)
+        self.assertTrue(started.wait(timeout=1.0))
+        cache.cancel_prefetch()
+
+        self.assertEqual(len(worker_ids), 1)
+        self.assertNotEqual(worker_ids[0], threading.get_ident())
+
+    def test_cancel_prefetch_joins_worker_before_next_start(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._kds_decoder()
+        fill_started = threading.Event()
+        release_fill = threading.Event()
+
+        def blocking_cover(start: int, end: int) -> list[DecodedPicture]:
+            fill_started.set()
+            release_fill.wait(timeout=1.0)
+            return [self._picture(start, 0)]
+
+        decoder.cover_pts_range.side_effect = blocking_cover
+        strategy = PowerOfTwoPrefillStrategy(anchor_pts=0, nominal_frame_period_pts=1, mode=PrefillMode.FORWARD)
+
+        cache.start_background_prefetch(strategy, decoder)
+        self.assertTrue(fill_started.wait(timeout=1.0))
+        cache.cancel_prefetch()
+        release_fill.set()
+        cache.start_background_prefetch(strategy, decoder)
+        cache.cancel_prefetch()
+
+    def test_request_committed_preempts_background_prefetch(self) -> None:
+        """Synchronous committed requests cancel in-flight prefetch before decode."""
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._committed_decoder()
+        cache.attach_decoder(decoder)
+        prefetch_started = threading.Event()
+
+        def slow_cover(start: int, end: int) -> list[DecodedPicture]:
+            prefetch_started.set()
+            if cache._cancellation_event.wait(timeout=1.0):
+                return []
+            return [self._picture(start, start % 256)]
+
+        decoder.cover_pts_range.side_effect = slow_cover
+        strategy = PowerOfTwoPrefillStrategy(anchor_pts=0, nominal_frame_period_pts=1, mode=PrefillMode.FORWARD)
+        cache.start_background_prefetch(strategy, decoder)
+        self.assertTrue(prefetch_started.wait(timeout=1.0))
+
+        result = cache.request_committed(1)
+
+        self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
+        self.assertEqual(result.presentation_key, 1)
+        decoder.fill_kds.assert_called()
+
+    def test_request_preview_preempts_background_prefetch(self) -> None:
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._kds_decoder()
+        decoder.seek_to_keyframe.return_value = self._picture(0, 3)
+        cache.attach_decoder(decoder)
+        prefetch_started = threading.Event()
+
+        def slow_cover(start: int, end: int) -> list[DecodedPicture]:
+            prefetch_started.set()
+            if cache._cancellation_event.wait(timeout=1.0):
+                return []
+            return [self._picture(start, 0)]
+
+        decoder.cover_pts_range.side_effect = slow_cover
+        strategy = PowerOfTwoPrefillStrategy(anchor_pts=0, nominal_frame_period_pts=1, mode=PrefillMode.FORWARD)
+        cache.start_background_prefetch(strategy, decoder)
+        self.assertTrue(prefetch_started.wait(timeout=1.0))
+
+        cache.request_preview(5)
+
+        decoder.seek_to_keyframe.assert_called_once_with(5)
+        cache.cancel_prefetch()
+
+    def test_backward_lattice_miss_refills_missing_presentation_key(self) -> None:
+        """Lattice-step target PTS missing from cache triggers KDS refill (backward miss)."""
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._committed_decoder()
+        cache.attach_decoder(decoder)
+
+        cache.request_committed(2)
+        with cache._lock:
+            cache._cache.pop(1, None)
+            cache._access_order.pop(1, None)
+            cache._frame_sizes.pop(1, None)
+
+        result = cache.request_committed(1, lattice_target=True)
+
+        self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
+        self.assertEqual(result.presentation_key, 1)
+        self.assertEqual(decoder.fill_kds.call_count, 2)
+
+    def test_committed_target_below_all_picture_pts_returns_out_of_range(self) -> None:
+        """L3 inequality rule: non-anchor target with no floor after fill yields OUT_OF_RANGE."""
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._kds_decoder()
+        decoder.fill_kds.return_value = [self._picture(5, 0), self._picture(6, 1)]
+        decoder.has_more_kds.return_value = False
+        decoder.next_kds_start_pts.return_value = None
+        cache.attach_decoder(decoder)
+
+        result = cache.request_committed(4)
+
+        self.assertEqual(result.status, FrameRequestStatus.OUT_OF_RANGE)
+        self.assertIsNone(result.frame)
+
+    def test_anchor_shim_synthesizes_at_stream_start_pts(self) -> None:
+        """Stream-open anchor: copy lowest PTS raster to stream_start_pts when floor missing."""
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._kds_decoder()
+        decoder.fill_kds.return_value = [self._picture(1, 10), self._picture(2, 20), self._picture(3, 30)]
+        decoder.has_more_kds.return_value = False
+        decoder.next_kds_start_pts.return_value = None
+        cache.attach_decoder(decoder)
+
+        result = cache.request_committed(0)
+
+        self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
+        self.assertEqual(result.presentation_key, 0)
+        self.assertEqual(result.resolved_presentation_time_seconds, 0.0)
+        self.assertIsNone(result.prev_presentation_pts)
+        self.assertEqual(result.next_presentation_pts, 1)
+        assert result.frame is not None
+        np.testing.assert_array_equal(result.frame, np.full((2, 2, 3), 10, dtype=np.uint8))
+
+    def test_preview_anchor_shim_at_stream_start_pts(self) -> None:
+        """Preview at stream anchor copies landing keyframe raster when anchor PTS has no floor."""
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._kds_decoder()
+        decoder.seek_to_keyframe.return_value = self._picture(1, 42)
+        cache.attach_decoder(decoder)
+
+        result = cache.request_preview(0)
+
+        self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
+        self.assertEqual(result.presentation_key, 0)
+        self.assertEqual(result.resolved_presentation_time_seconds, 0.0)
+        self.assertEqual(result.next_presentation_pts, 1)
+        assert result.frame is not None
+        np.testing.assert_array_equal(result.frame, np.full((2, 2, 3), 42, dtype=np.uint8))
+
+    def test_committed_at_landing_keyframe_pts_succeeds_after_fill(self) -> None:
+        """Committed request at the decoder landing PTS succeeds (contrast with T=0 scheduling gap)."""
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._kds_decoder()
+        decoder.fill_kds.return_value = [self._picture(1, 0), self._picture(2, 1), self._picture(3, 2)]
+        decoder.has_more_kds.return_value = True
+        decoder.next_kds_start_pts.return_value = 100
+        cache.attach_decoder(decoder)
+
+        result = cache.request_committed(1)
+
+        self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
+        self.assertEqual(result.presentation_key, 1)
+
+
+_NORMATIVE_SAMPLES = (
+    "file_example_AVI_640_800kB_12fps_with_1s_black.mp4",
+    "file_example_AVI_480_750kB_24fps_with_1s_black.mp4",
+)
+
+
+class TestTimelineStartCommittedContract(unittest.TestCase):
+    """L1 scheduling at T=0 vs L3 committed selection on normative fixtures.
+
+    At stream open, L1 maps T=0 to ``stream_start_pts``. When the first decoded pictures
+    sit above that anchor, L3 stream-anchor shim delivers SUCCESS at ``stream_start_pts``.
+    """
+
+    def setUp(self) -> None:
+        self.sample_data_dir = Path(__file__).parent / "sample_data"
+
+    def _normative_sample(self) -> Path:
+        for name in _NORMATIVE_SAMPLES:
+            candidate = self.sample_data_dir / name
+            if candidate.exists():
+                return candidate
+        return self.sample_data_dir / _NORMATIVE_SAMPLES[0]
+
+    def test_timeline_zero_committed_succeeds_via_anchor_shim(self) -> None:
+        from video_comparator.decode.video_decoder import VideoDecoder
+        from video_comparator.media.video_metadata import VideoMetadata
+        from video_comparator.sync.timeline_controller import TimelineController
+
+        sample = self._normative_sample()
+        if not sample.exists():
+            self.skipTest(f"Normative sample not found: {sample}")
+
+        metadata = VideoMetadata.from_path(sample)
+        timeline = TimelineController(metadata, metadata)
+        decoder = VideoDecoder(metadata)
+        cache: FrameCache | None = None
+        try:
+            timeline_target = timeline.get_resolved_pts_ticks_video1()
+            landing_key = decoder.seek_to_keyframe(timeline_target).presentation_key
+            self.assertEqual(timeline_target, metadata.stream_start_pts)
+
+            cache = FrameCache(max_memory_mb=50)
+            cache.attach_decoder(decoder)
+            result = cache.request_committed(timeline_target)
+
+            self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
+            self.assertIsNotNone(result.frame)
+            self.assertEqual(result.presentation_key, timeline_target)
+            if timeline_target < landing_key:
+                self.assertEqual(result.resolved_presentation_time_seconds, 0.0)
+                self.assertIsNone(result.prev_presentation_pts)
+                self.assertEqual(result.next_presentation_pts, landing_key)
+
+            landing_result = cache.request_committed(landing_key)
+            self.assertEqual(landing_result.status, FrameRequestStatus.SUCCESS)
+            self.assertEqual(landing_result.presentation_key, landing_key)
+        finally:
+            decoder.close()
+            if cache is not None:
+                cache.close()

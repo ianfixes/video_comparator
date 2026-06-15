@@ -1,5 +1,15 @@
 """Main application class.
 
+API tiers (Phase 4R):
+- **Continuous playback:** ``_on_playback_timer`` is the only path that advances master **T**
+  during ``PLAYING``; it calls ``PlaybackController.tick(delta)`` only (no
+  ``TimelineController.set_position`` / ``set_master_position_ticks`` on the timer path).
+- **Discrete navigation:** frame-step and ±10 s seek handlers update **T** via
+  ``PlaybackController`` frame-step or ``set_master_position_ticks`` (keyboard seek); slider
+  changes convert to ticks at the UI boundary then ``PlaybackController.deliver_current`` (committed).
+- **Display refresh:** after any position change, timeline slider ``update_position`` reads
+  authoritative ticks through ``current_position`` (float shim for wx slider ms).
+
 Responsibilities:
 - Bootstrap the application
 - Wire dependencies between subsystems
@@ -10,13 +20,14 @@ Responsibilities:
 
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Union
 from unittest.mock import MagicMock
 
 import numpy as np
 import wx
 
 from video_comparator.app.main_frame import MainFrame
+from video_comparator.app.play_perf import PlayPerfRecorder
 from video_comparator.cache.frame_cache import FrameCache, print_framedebug
 from video_comparator.common.types import LayoutOrientation, PlaybackDirection, PlaybackState, ScalingMode
 from video_comparator.config.settings import Settings
@@ -29,7 +40,16 @@ from video_comparator.media.video_metadata import VideoMetadata
 from video_comparator.playback.playback_controller import PlaybackController
 from video_comparator.render.scaling_calculator import ScalingCalculator
 from video_comparator.render.video_pane import VideoPane
+
+
+class ReplPlayPending:
+    """Sentinel: timed ``play`` started; ScriptRepl polls and prints the response later."""
+
+
+REPL_PLAY_PENDING = ReplPlayPending()
+ReplCommandResult = Union[str, ReplPlayPending]
 from video_comparator.sync.timeline_controller import TimelineController
+from video_comparator.sync.timeline_ticks import seconds_to_master_ticks
 from video_comparator.ui.controls import ControlPanel
 from video_comparator.ui.layout_manager import LayoutManager
 
@@ -83,6 +103,10 @@ class Application:
         self._playback_timer: Optional[wx.Timer] = None
         self._last_tick_time: float = 0.0
         self._is_shutting_down: bool = False
+        self._script_repl_enabled: bool = False
+        self._repl_timed_play_deadline: Optional[float] = None
+        self._repl_timed_play_limit_seconds: Optional[float] = None
+        self._repl_play_perf = PlayPerfRecorder()
 
     def initialize(self) -> None:
         """Initialize the application and create all subsystems."""
@@ -346,7 +370,10 @@ class Application:
         self.timeline_controller.set_sync_offset(self._initial_sync_offset_frames)
         if self.control_panel is not None:
             self.control_panel.sync_controls.update_offset()
-        self._on_sync_offset_changed()
+            if self.control_panel.timeline_slider is not None:
+                self.control_panel.timeline_slider.update_range_after_sync_offset_change()
+        if self._initial_sync_offset_frames != 0:
+            self._on_sync_offset_changed()
 
     def _create_placeholder_metadata(self) -> VideoMetadata:
         """Create placeholder metadata for initial state (no video loaded).
@@ -390,6 +417,21 @@ class Application:
         """
         has1 = result_video1.frame is not None
         has2 = result_video2.frame is not None
+        if self._repl_play_perf.is_active():
+            if has1 and has2:
+                self._repl_play_perf.record_delivery(
+                    frame_v1=frame_v1,
+                    frame_v2=frame_v2,
+                    time_v1=time_v1,
+                    time_v2=time_v2,
+                )
+            else:
+                self._repl_play_perf.record_discard(
+                    frame_v1=frame_v1,
+                    frame_v2=frame_v2,
+                    status_v1=result_video1.status.name,
+                    status_v2=result_video2.status.name,
+                )
         print_framedebug(
             "Application: frames_ready received frame_v1=%d frame_v2=%d "
             "has_frame1=%s has_frame2=%s status1=%s status2=%s"
@@ -442,9 +484,13 @@ class Application:
             self.video_pane2.set_playback_info(time_v2, frame_v2)
 
     def _on_timeline_position_changed(self) -> None:
-        """Called when user changes timeline position (e.g. slider drag). Request frames at new position."""
+        """Called when user changes timeline position (slider). Committed paired delivery at new T.
+
+        TODO(build-l4): split drag (preview, prefill None) from release/click (committed + prefill);
+        scrub-while-PLAYING implicit pause/resume.
+        """
         if self.playback_controller is not None:
-            self.playback_controller.request_frames_at_current_position()
+            self.playback_controller.deliver_current()
 
     def _on_sync_offset_changed(self) -> None:
         """Called when user changes sync offset (slider or ±1). Refresh timeline UI and frames when not playing."""
@@ -455,7 +501,7 @@ class Application:
         if self.playback_controller is None:
             return
         if self.playback_controller.state != PlaybackState.PLAYING:
-            self.playback_controller.request_frames_at_current_position()
+            self.playback_controller.deliver_current()
 
     def _create_playback_timer(self) -> None:
         """Create and bind the playback advance timer (call tick when playing)."""
@@ -470,7 +516,12 @@ class Application:
         event.Skip()
 
     def _on_playback_timer(self, event: wx.TimerEvent) -> None:
-        """Advance playback when playing and update timeline slider."""
+        """Advance continuous playback via ``PlaybackController.tick`` only.
+
+        Does not call ``TimelineController.set_position`` directly; ``tick`` updates master **T**
+        in tick space and delivers per-stream committed pictures when lattice boundaries cross.
+        Refreshes the timeline slider from the controller after each tick.
+        """
         if self.playback_controller is None:
             return
         if self.playback_controller.state != PlaybackState.PLAYING:
@@ -479,9 +530,31 @@ class Application:
             self._last_tick_time = 0.0
             return
         now = time.perf_counter()
+        timeline = self.timeline_controller
+        record_perf = self._repl_play_perf.is_active() and timeline is not None
+        before_ticks = 0
+        if record_perf:
+            assert timeline is not None
+            before_ticks = timeline.get_master_position_ticks()
+        wall_delta = (now - self._last_tick_time) if self._last_tick_time > 0 else 0.0
+        handler_start = now
         if self._last_tick_time > 0:
             delta = now - self._last_tick_time
+            if timeline is not None and timeline.metadata_video1.fps > 0:
+                # Cap wall-clock delta so a slow decode cannot advance **T** by many frames at once.
+                max_delta = 1.0 / timeline.metadata_video1.fps
+                if delta > max_delta:
+                    delta = max_delta
             self.playback_controller.tick(delta)
+        handler_ms = (time.perf_counter() - handler_start) * 1000.0
+        if record_perf and timeline is not None:
+            after_ticks = timeline.get_master_position_ticks()
+            self._repl_play_perf.record_tick(
+                wall_delta=wall_delta,
+                handler_ms=handler_ms,
+                advanced=after_ticks != before_ticks,
+                master_ticks=after_ticks,
+            )
         self._last_tick_time = now
         if self.control_panel is not None and self.control_panel.timeline_slider is not None:
             self.control_panel.timeline_slider.update_position()
@@ -520,17 +593,17 @@ class Application:
         self._seek_timeline_seconds(10.0)
 
     def _seek_timeline_seconds(self, delta_seconds: float) -> None:
-        """Apply a signed timeline jump and refresh slider + frames."""
+        """Apply a signed timeline jump in master tick space; refresh slider + frames."""
         if self.timeline_controller is None:
             return
-        min_p, max_p = self.timeline_controller.get_effective_range()
-        if max_p <= min_p:
+        min_ticks, max_ticks = self.timeline_controller.get_effective_range_ticks()
+        if max_ticks <= min_ticks:
             return
-        cur = self.timeline_controller.current_position
-        new_t = max(min_p, min(cur + delta_seconds, max_p))
-        if new_t == cur:
+        cur_ticks = self.timeline_controller.get_master_position_ticks()
+        new_ticks = max(min_ticks, min(cur_ticks + seconds_to_master_ticks(delta_seconds), max_ticks))
+        if new_ticks == cur_ticks:
             return
-        self.timeline_controller.set_position(new_t)
+        self.timeline_controller.set_master_position_ticks(new_ticks)
         if self.control_panel is not None and self.control_panel.timeline_slider is not None:
             self.control_panel.timeline_slider.update_position()
         self._on_timeline_position_changed()
@@ -553,13 +626,22 @@ class Application:
         if self.control_panel is not None:
             self.control_panel.update_button_states()
 
-    def _handle_stop(self) -> None:
-        """Handle stop command."""
+    def _stop_and_rewind_to_start(self) -> None:
+        """Stop playback, set T=0, sync slider, refresh panes (no cache invalidate)."""
         if self.playback_controller is None:
             return
+        for cache in (self.frame_cache_video1, self.frame_cache_video2):
+            if cache is not None:
+                cache.cancel_prefetch()
         self.playback_controller.stop()
+        if self.control_panel is not None and self.control_panel.timeline_slider is not None:
+            self.control_panel.timeline_slider.update_position()
         if self.control_panel is not None:
             self.control_panel.update_button_states()
+
+    def _handle_stop(self) -> None:
+        """Handle stop command (UI Stop, Ctrl+S)."""
+        self._stop_and_rewind_to_start()
 
     def _handle_step_forward(self) -> None:
         """Handle step forward command."""
@@ -781,7 +863,7 @@ class Application:
             if self.control_panel is not None:
                 self.control_panel.set_playback_controller(self.playback_controller)
             self.timeline_controller.set_position(0.0)
-            self.playback_controller.request_frames_at_current_position()
+            self.playback_controller.deliver_current()
             if self.control_panel is not None and self.control_panel.timeline_slider is not None:
                 self.control_panel.timeline_slider.update_position()
 
@@ -834,6 +916,236 @@ class Application:
             self.control_panel.sync_controls.update_offset()
         self._on_sync_offset_changed()
 
+    def enable_script_repl(self) -> None:
+        """Enable stdin REPL (call before ``run()``). Commands run on the GUI thread."""
+        self._script_repl_enabled = True
+
+    def start_scripted_testing_mode(self) -> None:
+        """Start the playback timer without entering ``MainLoop`` (integration tests)."""
+        if self._playback_timer is not None:
+            self._playback_timer.Start(33)
+            self._last_tick_time = 0.0
+
+    def stop_scripted_testing_mode(self) -> None:
+        """Stop the playback timer after scripted integration tests."""
+        if self._playback_timer is not None:
+            self._playback_timer.Stop()
+            self._last_tick_time = 0.0
+
+    def drain_pending_events(self, seconds: float) -> None:
+        """Process wx events for up to ``seconds`` (load, decode callbacks, timer ticks)."""
+        if self.app is None:
+            return
+        deadline = time.monotonic() + max(seconds, 0.0)
+        while time.monotonic() < deadline:
+            self.app.ProcessPendingEvents()
+            time.sleep(0.02)
+
+    def is_repl_timed_play_pending(self) -> bool:
+        """True while a REPL ``play`` awaits auto-pause (playback timer must run)."""
+        return self._repl_timed_play_deadline is not None
+
+    def poll_repl_timed_play(self) -> Optional[str]:
+        """When timed ``play`` finishes or times out, return the REPL line; else ``None``."""
+        if self._repl_timed_play_deadline is None:
+            return None
+        limit_seconds = self._repl_timed_play_limit_seconds or 0.0
+        if time.monotonic() > self._repl_timed_play_deadline:
+            self._repl_play_perf.discard()
+            self._clear_repl_timed_play()
+            return f"ERR: play {limit_seconds}s did not finish within allotted time"
+        if self.playback_controller is not None and self.playback_controller.state == PlaybackState.PLAYING:
+            return None
+        return self._repl_finish_timed_play_response()
+
+    def _repl_finish_timed_play_response(self) -> str:
+        self._repl_process_pending_events()
+        events = self._repl_play_perf.stop()
+        self._clear_repl_timed_play()
+        lines = [f"OK: {self._repl_status_summary()}", self._repl_play_perf.format_line(events)]
+        return "\n".join(lines)
+
+    def execute_script_command(self, line: str) -> ReplCommandResult:
+        """Execute one REPL line (must run on the main/GUI thread).
+
+        Returns:
+            Immediate ``OK``/``ERR`` text, or ``REPL_PLAY_PENDING`` for timed ``play``.
+        """
+        from video_comparator.app.script_repl import ReplParseError, parse_repl_line
+
+        try:
+            command = parse_repl_line(line)
+        except ReplParseError as exc:
+            return f"ERR: {exc}"
+        if command is None:
+            return "OK: (ignored)"
+        if command.name == "info":
+            self._repl_process_pending_events()
+            return self._repl_info()
+        if command.name == "quit":
+            return self._repl_quit()
+        try:
+            if not self._has_loaded_video_for_repl():
+                return "ERR: no video loaded"
+            if command.name == "stop":
+                self._repl_stop()
+            elif command.name == "step":
+                self._repl_step(int(command.numeric_arg))  # type: ignore[arg-type]
+            elif command.name == "play":
+                self._repl_start_timed_play(float(command.numeric_arg))  # type: ignore[arg-type]
+                return REPL_PLAY_PENDING
+            elif command.name == "offset-relative":
+                self._repl_offset_relative(int(command.numeric_arg))  # type: ignore[arg-type]
+            elif command.name == "offset-absolute":
+                self._repl_offset_absolute(int(command.numeric_arg))  # type: ignore[arg-type]
+            elif command.name == "seek-relative":
+                self._seek_timeline_seconds(float(command.numeric_arg))  # type: ignore[arg-type]
+            elif command.name == "seek-absolute":
+                self._repl_seek_absolute(float(command.numeric_arg))  # type: ignore[arg-type]
+            else:
+                return f"ERR: unhandled command {command.name!r}"
+        except Exception as exc:
+            return f"ERR: {exc}"
+        self._repl_process_pending_events()
+        return f"OK: {self._repl_status_summary()}"
+
+    def _repl_process_pending_events(self) -> None:
+        """Run pending wx callbacks (e.g. ``CallAfter`` pane updates) before REPL status/info."""
+        if self.app is not None:
+            for _ in range(50):
+                self.app.ProcessPendingEvents()
+
+    def _has_loaded_video_for_repl(self) -> bool:
+        has_v1 = self.metadata_video1 is not None and self.metadata_video1.file_path is not None
+        has_v2 = self.metadata_video2 is not None and self.metadata_video2.file_path is not None
+        return has_v1 or has_v2
+
+    def _repl_info(self) -> str:
+        """Report pane overlay text and control-panel slider/label state."""
+        lines = ["OK:"]
+        if self.control_panel is not None:
+            ts = self.control_panel.timeline_slider
+            slider_ms = ts.slider.GetValue()
+            lines.append(f"timeline_slider_ms={slider_ms}")
+            lines.append(f"timeline_label={ts.position_label.GetLabel()!r}")
+            sync = self.control_panel.sync_controls
+            lines.append(f"offset_slider_frames={sync.offset_slider.GetValue()}")
+            lines.append(f"offset_label={sync.offset_label.GetLabel()!r}")
+        else:
+            lines.append("timeline=(no control panel)")
+            lines.append("offset=(no control panel)")
+        lines.append("video1:")
+        lines.extend(f"  {row}" for row in self._repl_pane_overlay_lines(self.video_pane1))
+        lines.append("video2:")
+        lines.extend(f"  {row}" for row in self._repl_pane_overlay_lines(self.video_pane2))
+        if self.playback_controller is not None:
+            lines.append(f"playback_state={self.playback_controller.state.name}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _repl_pane_overlay_lines(pane: Optional[VideoPane]) -> list[str]:
+        if pane is None:
+            return ["(no pane)"]
+        return pane.get_overlay_lines()
+
+    @staticmethod
+    def _repl_committed_frame_display(pane: Optional[VideoPane]) -> str:
+        if pane is None:
+            return "?"
+        index = pane.get_committed_frame_index()
+        return "?" if index is None else str(index)
+
+    def _repl_status_summary(self) -> str:
+        if self.timeline_controller is None:
+            return "intent_T=? committed_f1=? committed_f2=? sync=? state=?"
+        t = self.timeline_controller.current_position
+        f1 = self._repl_committed_frame_display(self.video_pane1)
+        f2 = self._repl_committed_frame_display(self.video_pane2)
+        sync = self.timeline_controller.sync_offset_frames
+        state = self.playback_controller.state.name if self.playback_controller is not None else "?"
+        return f"intent_T={t:.3f} committed_f1={f1} committed_f2={f2} sync={sync} state={state}"
+
+    def _repl_step(self, frame_count: int) -> None:
+        if frame_count == 0 or self.playback_controller is None:
+            return
+        forward = frame_count > 0
+        steps = abs(frame_count)
+        for _ in range(steps):
+            if forward:
+                self._handle_step_forward()
+            else:
+                self._handle_step_backward()
+
+    def _repl_start_timed_play(self, limit_seconds: float) -> None:
+        """Start timed play; ScriptRepl polls ``poll_repl_timed_play`` (does not block GUI)."""
+        if self.playback_controller is None:
+            raise RuntimeError("playback controller not initialized")
+        if limit_seconds == 0.0:
+            raise ValueError("play requires non-zero seconds")
+        self._repl_play_perf.start()
+        self.playback_controller.play(limit_seconds=limit_seconds)
+        if self.control_panel is not None:
+            self.control_panel.update_button_states()
+        try:
+            speed = max(float(self.playback_controller.playback_speed), 0.01)
+        except (TypeError, ValueError):
+            speed = 1.0
+        self._repl_timed_play_limit_seconds = abs(limit_seconds)
+        # Timeline play advances one frame period per timer tick; allow several seconds of wall
+        # time per second of timeline so slow GOP decodes can still reach the limit and pause.
+        wall_budget = (self._repl_timed_play_limit_seconds / speed) * 8.0 + 8.0
+        self._repl_timed_play_deadline = time.monotonic() + wall_budget
+
+    def _clear_repl_timed_play(self) -> None:
+        self._repl_timed_play_deadline = None
+        self._repl_timed_play_limit_seconds = None
+
+    def _repl_quit(self) -> str:
+        """Exit the application main loop (REPL and scripted manual tests)."""
+        if self.app is not None:
+            wx.CallAfter(self._exit_main_loop_for_repl)
+        return "OK: quitting"
+
+    def _exit_main_loop_for_repl(self) -> None:
+        if self.app is not None:
+            self.app.ExitMainLoop()
+
+    def _repl_offset_relative(self, frame_delta: int) -> None:
+        if frame_delta == 0 or self.timeline_controller is None:
+            return
+        if self.control_panel is None or not self.control_panel.sync_controls.offset_slider.IsEnabled():
+            raise RuntimeError("sync offset controls disabled (need two videos)")
+        for _ in range(abs(frame_delta)):
+            if frame_delta > 0:
+                self._handle_sync_nudge_forward()
+            else:
+                self._handle_sync_nudge_backward()
+
+    def _repl_offset_absolute(self, offset_frames: int) -> None:
+        if self.timeline_controller is None:
+            return
+        if self.control_panel is None or not self.control_panel.sync_controls.offset_slider.IsEnabled():
+            raise RuntimeError("sync offset controls disabled (need two videos)")
+        self.timeline_controller.set_sync_offset(offset_frames)
+        self.control_panel.sync_controls.update_offset()
+        self._on_sync_offset_changed()
+
+    def _repl_seek_absolute(self, position_seconds: float) -> None:
+        if self.timeline_controller is None:
+            return
+        if position_seconds < 0.0:
+            raise ValueError("seek-absolute requires position >= 0")
+        self.timeline_controller.set_position(position_seconds)
+        if self.control_panel is not None and self.control_panel.timeline_slider is not None:
+            self.control_panel.timeline_slider.update_position()
+        self._on_timeline_position_changed()
+        if self.control_panel is not None:
+            self.control_panel.update_button_states()
+
+    def _repl_stop(self) -> None:
+        """REPL stop — same as UI Stop (Specification §5 / §14)."""
+        self._stop_and_rewind_to_start()
+
     def run(self) -> int:
         """Run the application main event loop.
 
@@ -845,6 +1157,12 @@ class Application:
 
         if self._playback_timer is not None:
             self._playback_timer.Start(33)
+        if self._script_repl_enabled and self.main_frame is not None:
+            import sys
+
+            from video_comparator.app.script_repl import ScriptRepl
+
+            ScriptRepl(self, sys.stdin).start()
         self.app.MainLoop()
         return 0
 
@@ -853,6 +1171,7 @@ class Application:
         if self._is_shutting_down:
             return
         self._is_shutting_down = True
+        self._clear_repl_timed_play()
 
         if self._playback_timer is not None:
             self._playback_timer.Stop()

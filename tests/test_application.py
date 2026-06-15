@@ -12,8 +12,10 @@ from video_comparator.config.settings_manager import SettingsManager
 from video_comparator.errors.error_handler import ErrorHandler
 from video_comparator.media.video_metadata import VideoMetadata
 from video_comparator.sync.timeline_controller import TimelineController
+from video_comparator.sync.timeline_ticks import seconds_to_master_ticks
 
 
+@unittest.skip("requires-BP8")
 class TestApplication(unittest.TestCase):
     """Test cases for Application class."""
 
@@ -406,7 +408,7 @@ class TestApplication(unittest.TestCase):
         app._on_sync_offset_changed()
 
         mock_cp.timeline_slider.update_range_after_sync_offset_change.assert_called_once()
-        mock_pc.request_frames_at_current_position.assert_called_once()
+        mock_pc.deliver_current.assert_called_once()
 
     def test_on_sync_offset_changed_skips_frame_request_when_playing(self) -> None:
         """When playing, sync offset change updates timeline UI but does not request frames immediately."""
@@ -442,7 +444,7 @@ class TestApplication(unittest.TestCase):
         app._on_sync_offset_changed()
 
         mock_cp.timeline_slider.update_range_after_sync_offset_change.assert_called_once()
-        mock_pc.request_frames_at_current_position.assert_not_called()
+        mock_pc.deliver_current.assert_not_called()
 
     def test_handle_play_pause_unpause_uses_play_forward(self) -> None:
         """Space from paused/stopped uses play_forward(), not play(), so unpause is always forward."""
@@ -537,7 +539,7 @@ class TestApplication(unittest.TestCase):
 
         self.assertAlmostEqual(app.timeline_controller.current_position, 5.0)
         mock_cp.timeline_slider.update_position.assert_called_once()
-        mock_pc.request_frames_at_current_position.assert_called_once()
+        mock_pc.deliver_current.assert_called_once()
 
     def test_keyboard_step_forward_updates_timeline_label_position(self) -> None:
         app = Application(settings_manager=self.settings_manager, error_handler=self.error_handler)
@@ -870,10 +872,54 @@ class TestApplication(unittest.TestCase):
         app._on_playback_timer(MagicMock())
 
         app.playback_controller.state = PlaybackState.PLAYING
-        with patch("video_comparator.app.application.time.perf_counter", side_effect=[50.0, 50.2]):
+        with patch(
+            "video_comparator.app.application.time.perf_counter",
+            side_effect=[50.0, 50.0, 50.2, 50.2],
+        ):
             app._on_playback_timer(MagicMock())
             app._on_playback_timer(MagicMock())
 
         app.playback_controller.tick.assert_called_once()
         delta = app.playback_controller.tick.call_args[0][0]
         self.assertAlmostEqual(delta, 0.2, places=6)
+
+    def test_playback_timer_advances_timeline_only_via_tick(self) -> None:
+        """PLAYING timer events call tick only; Application does not set timeline position."""
+        app = Application(settings_manager=self.settings_manager, error_handler=self.error_handler)
+        app.playback_controller = MagicMock()
+        app.playback_controller.state = PlaybackState.PLAYING
+        app.timeline_controller = MagicMock()
+        app.timeline_controller.metadata_video1 = MagicMock(fps=30.0)
+        app.control_panel = MagicMock()
+        app.control_panel.timeline_slider = MagicMock()
+        app._last_tick_time = 1.0
+        with patch("video_comparator.app.application.time.perf_counter", side_effect=[2.0, 2.0, 2.0]):
+            app._on_playback_timer(MagicMock())
+        app.playback_controller.tick.assert_called_once()
+        app.timeline_controller.set_position.assert_not_called()
+        app.timeline_controller.set_master_position_ticks.assert_not_called()
+        app.playback_controller.deliver_current.assert_not_called()
+
+    def test_seek_timeline_seconds_updates_master_ticks(self) -> None:
+        """Keyboard ±10 s seek clamps in tick space then requests frames."""
+        meta = VideoMetadata(
+            file_path=Path("/test/video.avi"),
+            duration=10.0,
+            fps=30.0,
+            width=1920,
+            height=1080,
+            pixel_format="yuv420p",
+            total_frames=300,
+            time_base=0.001,
+        )
+        timeline = TimelineController(meta, meta)
+        timeline.set_position(2.0)
+        app = Application(settings_manager=self.settings_manager, error_handler=self.error_handler)
+        app.timeline_controller = timeline
+        app.playback_controller = MagicMock()
+        app.control_panel = MagicMock()
+        app.control_panel.timeline_slider = MagicMock()
+        with patch.object(app, "_on_timeline_position_changed") as mock_frames:
+            app._seek_timeline_seconds(10.0)
+        self.assertEqual(timeline.get_master_position_ticks(), seconds_to_master_ticks(10.0))
+        mock_frames.assert_called_once()

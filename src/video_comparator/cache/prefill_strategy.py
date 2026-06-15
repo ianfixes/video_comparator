@@ -1,128 +1,104 @@
-"""Prefill strategy for frame cache.
+"""Prefill strategy for the frame cache.
 
 Responsibilities:
-- Define which frames should be protected from cache eviction
-- Generate frame numbers in priority order (does not need to know cache size)
+- Declare an ordered list of bounded inclusive PTS ranges (``start_pts``..``end_pts``) to prefill
 - Swappable strategy pattern for different prefetching approaches
+
+Scheduling contract (normative): strategies yield integer PTS-tick ranges only. Float timeline
+values may exist at UI boundaries; convert to PTS ticks once before prefill/decode. The strategy
+has no KDS insight — ``FrameCache`` / ``VideoDecoder`` map each range to KDS work.
 """
 
 from abc import ABC, abstractmethod
-from typing import Dict, Generator, Iterator, Optional
+from enum import Enum, auto
+from typing import List, Optional
+
+from video_comparator.sync.presentation_ticks import PtsRange
+
+# Power-of-2 chunk sizes (nominal frame periods) for bounded prefill ranges (Architecture L3).
+PREFILL_CHUNK_SIZES = (1, 2, 4, 8, 16, 32, 64)
+
+
+class PrefillRangeError(Exception):
+    """Raised when prefill range parameters are invalid (e.g. non-positive frame period)."""
+
+
+class PrefillMode(Enum):
+    """Direction of background prefill, selected from playback state by the caller."""
+
+    FORWARD = auto()
+    REVERSE = auto()
+    BIDIRECTIONAL = auto()
 
 
 class PrefillStrategy(ABC):
-    """Abstract base class for prefill strategies.
-
-    Prefill strategies generate frame numbers in priority order. The FrameCache
-    consumes frames from the generator until it reaches capacity, and those
-    consumed frames become the protected set. This design allows strategies to
-    focus on priority ordering without needing to know cache capacity in advance.
-    """
-
-    class FramesNotGeneratedError(Exception):
-        """Exception raised when protected frames have not been generated yet."""
-
-    _cacheable_frame_count: Optional[int] = None
-
-    @property
-    def cacheable_frame_count(self) -> Optional[int]:
-        """Read-only access to the number of cacheable frames."""
-        return self._cacheable_frame_count
+    """Abstract base: yields bounded inclusive PTS ranges in priority order (nearest first)."""
 
     @abstractmethod
-    def _generate_protected_frames(self) -> Generator[int, None, None]:
-        """Generate frame indices in priority order for protection.
+    def prefill_ranges(self) -> List[PtsRange]:
+        """Bounded inclusive PTS ranges to prefill, in priority order (nearest first).
 
-        Yields frame indices in order of priority (most important first).
-        The FrameCache will consume frames until it reaches capacity.
-        Strategies do not need to know or respect cache capacity.
-
-        Frame order must be deterministic and consistent.
-
-        Yields:
-            Frame indices in priority order
+        ``FrameCache.prefetch_ranges`` maps each range to KDS work.
         """
-        pass
-
-    def generate_protected_frames(self) -> Generator[int, None, None]:
-        """
-        Generate frame indices in priority order for protection.
-        The FrameCache will consume frames until it reaches capacity.
-        Strategies do not need to know or respect cache capacity.
-
-        Frame order must be deterministic and consistent.
-
-        Yields:
-            Frame indices in priority order
-        """
-        self._cacheable_frame_count = 0
-
-        for frame_num in self._generate_protected_frames():
-            self._cacheable_frame_count += 1
-            yield frame_num
-
-    def _protected_frames(self) -> Dict[int, None]:
-        """
-        Return the set of protected frames.
-        Implemented as a dict to guarantee deterministic order, as Python does not guarantee order of sets.
-        """
-        if self._cacheable_frame_count is None:
-            raise self.FramesNotGeneratedError()
-
-        # Naive/safe implementation: generate them again since it's deterministic
-        return dict.fromkeys(
-            x for i, x in enumerate(self._generate_protected_frames()) if i < self._cacheable_frame_count
-        )
-
-    def protected_frames(self) -> Dict[int, None]:
-        """
-        Return the set of protected frames if it has been generated
-        """
-        if self._cacheable_frame_count is None:
-            raise self.FramesNotGeneratedError()
-
-        # Naive/safe implementation: generate them again since it's deterministic
-        return self._protected_frames()
-
-    def is_protected_frame(self, frame_num: int) -> bool:
-        """Check if a specific frame is in the protected set.
-
-        This is a convenience method. The actual protected set is determined
-        by FrameCache consuming frames from generate_protected_frames().
-
-        Args:
-            frame_num: Frame index to check
-            protected_set: The set of protected frames (from FrameCache)
-
-        Returns:
-            True if the frame is in the protected set, False otherwise
-        """
-        if self._cacheable_frame_count is None:
-            raise self.FramesNotGeneratedError()
-        # Naive/safe implementation: generate a set every time
-        return frame_num in self.protected_frames()
+        raise NotImplementedError
 
 
-class TrivialPrefillStrategy(PrefillStrategy):
-    """Trivial prefill strategy that yields frames from a provided sequence."""
+class PowerOfTwoPrefillStrategy(PrefillStrategy):
+    """Bounded PTS ranges in power-of-2 chunks around an anchor (Architecture L3).
 
-    def __init__(self, frame_sequence: Iterator[int]) -> None:
-        """
-        Initialize with a sequence of frame indices, preserving insertion order and uniqueness.
+    Chunk sizes follow :data:`PREFILL_CHUNK_SIZES` nominal frame periods. ``FORWARD`` yields
+    ranges ahead of the anchor, ``REVERSE`` behind it, and ``BIDIRECTIONAL`` alternates ±
+    (+1, −1, +2, −2, …). The first forward chunk starts at ``next_pts`` and the first reverse
+    chunk ends at ``prev_pts`` when those lattice neighbours are known; otherwise the anchor ±
+    one nominal period is used. The caller uses no strategy at all for STOPPED / slider drag.
+    """
 
-        Args:
-            frame_sequence: Iterable of frame indices (any order, may have duplicates)
-        """
-        self.frame_sequence: Dict[int, None] = dict.fromkeys(frame_sequence)
+    def __init__(
+        self,
+        anchor_pts: int,
+        nominal_frame_period_pts: int,
+        mode: PrefillMode,
+        *,
+        next_pts: Optional[int] = None,
+        prev_pts: Optional[int] = None,
+    ) -> None:
+        if nominal_frame_period_pts < 1:
+            raise PrefillRangeError(f"nominal_frame_period_pts must be >= 1, got {nominal_frame_period_pts}")
+        self._anchor_pts = anchor_pts
+        self._step = nominal_frame_period_pts
+        self._mode = mode
+        self._next_pts = next_pts
+        self._prev_pts = prev_pts
 
-    def _generate_protected_frames(self) -> Generator[int, None, None]:
-        """Generate frame indices from the provided sequence."""
-        yield from self.frame_sequence.keys()
+    def _forward_ranges(self) -> List[PtsRange]:
+        cursor = self._next_pts if self._next_pts is not None else self._anchor_pts + self._step
+        ranges: List[PtsRange] = []
+        for size in PREFILL_CHUNK_SIZES:
+            end = cursor + (size - 1) * self._step
+            ranges.append(PtsRange(cursor, end))
+            cursor = end + self._step
+        return ranges
 
-    def _protected_frames(self) -> Dict[int, None]:
-        """Return the set of protected frames."""
-        if self._cacheable_frame_count is None:
-            raise self.FramesNotGeneratedError()
+    def _reverse_ranges(self) -> List[PtsRange]:
+        cursor = self._prev_pts if self._prev_pts is not None else self._anchor_pts - self._step
+        ranges: List[PtsRange] = []
+        for size in PREFILL_CHUNK_SIZES:
+            end = cursor
+            start = cursor - (size - 1) * self._step
+            if end >= 0:
+                ranges.append(PtsRange(max(0, start), end))
+            cursor -= size * self._step
+        return ranges
 
-        frame_keys = list(self.frame_sequence.keys())
-        return dict.fromkeys(frame_keys[: self._cacheable_frame_count])
+    def prefill_ranges(self) -> List[PtsRange]:
+        if self._mode is PrefillMode.FORWARD:
+            return self._forward_ranges()
+        if self._mode is PrefillMode.REVERSE:
+            return self._reverse_ranges()
+        forward = self._forward_ranges()
+        reverse = self._reverse_ranges()
+        interleaved: List[PtsRange] = []
+        for fwd, rev in zip(forward, reverse):
+            interleaved.append(fwd)
+            interleaved.append(rev)
+        return interleaved

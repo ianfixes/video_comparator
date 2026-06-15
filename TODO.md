@@ -29,7 +29,7 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 | **BP0** | Legacy purge | — | No legacy APIs in `src/` | **Complete** |
 | **BP1** | Foundation core | Foundation | `test_video_metadata.py`, `test_media_loader.py`, Phase 1–3 tests | **Complete** |
 | **BP2** | KDS decoder | L3 § Decode | `test_video_decoder.py` (all classes) | **Complete** |
-| **BP3** | Cache request service | L3 § Cache | `test_frame_cache.py`, `test_frame_result.py`, FFmpeg PNG gen | **Partial** |
+| **BP3** | Cache request service | L3 § Cache | `test_frame_cache.py`, `test_frame_result.py`, FFmpeg PNG gen | **Complete** |
 | **BP4** | Prefill + `PtsRange` | L3 § Prefill | `test_prefill_strategy.py`, `test_presentation_ticks.py`, cache prefetch | **Partial** |
 | **BP5** | Comparison clock + scheduling | L0 + L1 | `test_timeline_ticks.py`, `test_timeline_controller.py` | **Partial** |
 | **BP6** | Delivery orchestration | L2 | `test_playback_controller.py` | **Not started** |
@@ -41,7 +41,7 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 
 **Verification (goal-state):** Unlike-fps fixtures assert **paired paint only on seek-class events**; **per-pane** `presentation_key` cadence on play/step; `prev`/`next` on every delivery package; pane overlay from package only (not CFR-at-**T**); two decoders/two caches even for the same file path.
 
-**Next open work:** Finish **BP3**, then **BP4**, then **BP5** — strictly in order.
+**Next open work:** Finish **BP4**, then **BP5** — strictly in order.
 
 ---
 
@@ -159,14 +159,15 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 - [x] **`request_preview(target_pts_ticks) -> FrameResult`** — keyframes-only per call (no `fill_kds`)
 - [x] **`prefetch_ranges(strategy, decoder)`** — background fill via `cover_pts_range` / `fill_kds`
 - [x] **`start_background_prefetch(strategy, decoder)`** — threaded wrapper; skips when a burst is in flight
-- [ ] **`request_*` preempts** background range fill at decode boundaries (Arch *Cache bounds fill*)
+- [x] **`request_*` preempts** background range fill at decode boundaries (`cancel_prefetch` at start of `request_committed` / `request_preview`; tests in `test_frame_cache.py`)
 - [x] Every success sets `prev_presentation_pts` / `next_presentation_pts` from cache lattice on delivery package
 - [x] **`presentation_ordinal`** assigned on insert; included on every delivery package
-- [ ] **Backward navigation:** cache-only read when `prev_presentation_pts` populated; on miss, `seek_to_keyframe` + `fill_kds` over backward prefill range, then committed read (Arch *Backward navigation*; no reverse demux)
-- [ ] **Eviction:** protect keys in active ranges + playhead KDS; capacity floor ≥ **1.5×** (target **2×**) largest GOP picture count; LRU for surplus
+- [x] **Backward navigation:** cache-only read when lattice populated; lattice miss refills via `fill_kds` (`lattice_target=True` on frame step — `test_backward_lattice_miss_refills_missing_presentation_key`)
+- [x] **Eviction:** protect keys in active ranges + playhead KDS; capacity floor ≥ **1.5×** (target **2×**) largest GOP picture count; LRU for surplus (`test_protected_presentation_keys_survive_lru_before_unprotected`, `test_capacity_floor_tracks_largest_gop`)
 - [x] **Two decoders, two caches:** separate `VideoDecoder` + `FrameCache` per pane even when both open the same file path (Spec § independent decode)
 - [x] **Integration:** `test_reference_frames_ffmpeg.py` — KDS presentation walk vs `ffmpeg` PNG export (`test_generating_first_n_presentation_frames_for_manual_inspection`); pixel-compare test remains skipped (known YUV→RGB brightness delta)
-- [ ] **FrameCache errors:** `InvalidPresentationKeyError` / capacity-policy errors → `ErrorHandler` (Spec §12)
+- [x] **FrameCache errors:** `InvalidPresentationKeyError` / `CacheCapacityError` surfaced via L2 `PlaybackController._request_stream` → `ErrorHandler` (`test_cache_presentation_key_error_routes_to_error_handler`)
+- [x] **Stream anchor shim:** at `target_pts == stream_start_pts`, synthesize cache entry when first segment has no floor (`_maybe_insert_stream_anchor_shim`; committed + preview; `test_anchor_shim_synthesizes_at_stream_start_pts`, `TestTimelineStartCommittedContract`)
 
 **FrameResult delivery package:**
 

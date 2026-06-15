@@ -1,17 +1,30 @@
-"""Threaded frame cache with autonomous prefetching.
+"""Frame cache: KDS PTS request service (L3).
 
 Responsibilities:
-- Frame storage and retrieval (thread-safe)
-- LRU eviction policy (thread-safe)
-- Memory bounds management (thread-safe)
-- Autonomous background prefetching with request cancellation
-- Integration with PrefillStrategy to protect frames from eviction
+- Frame storage and retrieval keyed by ``presentation_key`` (stream PTS ticks), thread-safe
+- LRU eviction with a strategy-protected key set; per-stream capacity floor over the largest GOP
+- ``request_committed`` / ``request_preview`` synchronous PTS requests fulfilled via KDS decode
+- Background ``prefetch_ranges`` of a strategy's bounded PTS ranges (decoder maps ranges -> KDS)
+
+**Cache retention (normative):** Navigation (Stop, seek, step, strategy change) retains cached
+pictures; ``cancel_prefetch()`` stops background fill without clearing the cache. ``invalidate()``
+clears all entries only on **media lifecycle** (load/replace pane, Close Videos).
+
+Cache population: every picture the decoder produces during a fill is inserted under its
+presentation key. Eviction may drop entries later; the decode path does not discard intermediates
+at the decoder boundary.
+
+**Stream anchor shim (normative exception):** When a committed or preview request targets
+``stream_start_pts`` and the inequality rule has no floor after the first fill/landing, L3 may
+insert one synthetic entry at ``stream_start_pts`` (raster copied from the lowest PTS in that
+segment; overlay time 0.0). Mid-timeline targets never get this shim.
 """
 
-import queue
+import math
 import threading
 from collections import OrderedDict
-from typing import Any, Callable, Dict, List, Optional, Set, TextIO, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Set, TextIO, Tuple
 
 import numpy as np
 
@@ -19,11 +32,33 @@ from video_comparator.cache.frame_result import FrameResult
 from video_comparator.cache.prefill_strategy import PrefillStrategy
 from video_comparator.common.shell import get_env_bool, vd_debug_print
 from video_comparator.common.types import FrameRequestStatus
-from video_comparator.decode.video_decoder import DecodeError, SeekError, VideoDecoder
+from video_comparator.decode.video_decoder import DecodedPicture, DecodeError, SeekError, VideoDecoder
+from video_comparator.media.video_metadata import VideoMetadata
+
+# Retention floor multipliers over the largest observed GOP (picture count) per stream
+# (Architecture L3 *Memory / retention*: at least 1.5x, target 2x).
+CACHE_CAPACITY_FLOOR_MULTIPLIER = 1.5
+CACHE_CAPACITY_TARGET_MULTIPLIER = 2.0
+_PREFETCH_JOIN_TIMEOUT_S = 30.0
+
+
+class InvalidPresentationKeyError(ValueError):
+    """Raised when a PTS frame request uses an invalid (e.g. negative) presentation key."""
+
+
+class CacheCapacityError(Exception):
+    """Raised when the cache cannot satisfy its retention floor for the current GOP size."""
+
+
+@dataclass
+class _CacheEntry:
+    frame: np.ndarray
+    presentation_time_seconds: Optional[float]
+    presentation_ordinal: int = -1
+
 
 DEBUG_FORCE_UNIQUE_FRAMES = get_env_bool("DEBUG_FORCE_UNIQUE_FRAMES")
 DEBUG_UNIQUE_FRACTION = 4
-DEBUG_SKIP_CACHE_ENTIRELY = get_env_bool("DEBUG_SKIP_CACHE_ENTIRELY")
 DEBUG_PRINT_FRAMEDEBUG = get_env_bool("DEBUG_PRINT_FRAMEDEBUG")
 
 
@@ -35,22 +70,20 @@ def print_framedebug(
 
 
 class FrameCache:
-    """Thread-safe frame cache with autonomous background prefetching."""
-
-    _prefetch_coordination_semaphore: Optional[threading.Semaphore] = None
-    _prefetch_coordination_lock = threading.Lock()
+    """Thread-safe KDS PTS request service with bounded background prefetch."""
 
     def __init__(
         self,
         max_memory_mb: int = 100,
         frame_size_estimate_bytes: Optional[int] = None,
-        prefetch_coordination_semaphore: Optional[threading.Semaphore] = None,
+        source_id: int = 0,
     ) -> None:
-        """Initialize threaded frame cache with size and memory limits.
+        """Initialize the cache with memory limits.
 
         Args:
             max_memory_mb: Maximum memory usage in megabytes
             frame_size_estimate_bytes: Optional estimate of frame size in bytes
+            source_id: Diagnostic identifier for the owning stream
         """
         if max_memory_mb <= 0:
             raise ValueError(f"max_memory_mb must be > 0, got {max_memory_mb}")
@@ -60,380 +93,425 @@ class FrameCache:
 
         self.max_memory_bytes: int = max_memory_mb * 1024 * 1024
         self.frame_size_estimate_bytes: Optional[int] = frame_size_estimate_bytes
+        self.source_id: int = source_id
 
-        self._cache: Dict[int, np.ndarray] = {}
+        self._cache: Dict[int, _CacheEntry] = {}
         self._access_order: OrderedDict[int, None] = OrderedDict()
-        self._protected_frames: List[int] = []
-        self._protected_frames_set: Set[int] = set()
+        self._protected_presentation_keys: List[int] = []
+        self._protected_presentation_keys_set: Set[int] = set()
         self._frame_sizes: Dict[int, int] = {}
         self._current_memory_bytes = 0
         self._lock = threading.Lock()
 
-        if prefetch_coordination_semaphore is not None:
-            self._prefetch_semaphore = prefetch_coordination_semaphore
-        else:
-            with FrameCache._prefetch_coordination_lock:
-                if FrameCache._prefetch_coordination_semaphore is None:
-                    FrameCache._prefetch_coordination_semaphore = threading.Semaphore(2)
-                self._prefetch_semaphore = FrameCache._prefetch_coordination_semaphore
-
-        self._prefetch_queue: queue.Queue[Optional[int]] = queue.Queue()
-        self._cancellation_event = threading.Event()
-        self._sync_event = threading.Event()
-        self._prefetch_thread: Optional[threading.Thread] = None
-        self._shutdown_event = threading.Event()
+        # All VideoDecoder entry points for this instance are serialized here (PyAV is not
+        # thread-safe per container). Background prefetch cancellation is signalled by the event.
         self._decoder_lock = threading.Lock()
+        self._cancellation_event = threading.Event()
 
-        self._current_strategy: Optional[PrefillStrategy] = None
-        self._current_callback: Optional[Callable[[FrameResult], None]] = None
-        self._current_decoder: Optional[VideoDecoder] = None
-        self._current_decoder_metadata_total_frames: int = 0
+        # KDS request service: decoder bound once; largest GOP drives the capacity floor.
+        self._decoder: Optional[VideoDecoder] = None
+        self._largest_gop_pictures: int = 0
+        self._next_presentation_ordinal: int = 0
+        self._prefetch_thread: Optional[threading.Thread] = None
 
-    def get(self, frame_index: int) -> Optional[np.ndarray]:
-        """Retrieve a frame from cache (thread-safe).
-
-        Args:
-            frame_index: Frame index to retrieve
-
-        Returns:
-            Frame array if found in cache, None otherwise
-        """
+    def get(self, presentation_key: int) -> Optional[np.ndarray]:
+        """Retrieve a frame by presentation key (thread-safe). Returns a copy, or None on miss."""
         with self._lock:
-            if frame_index in self._cache:
-                self._update_access_order(frame_index)
-                return self._cache[frame_index].copy()
+            entry = self._cache.get(presentation_key)
+            if entry is not None:
+                self._update_access_order(presentation_key)
+                return entry.frame.copy()
         return None
 
-    def put(self, frame_index: int, frame: np.ndarray) -> None:
-        """Store a frame in cache (thread-safe).
-
-        Args:
-            frame_index: Frame index
-            frame: Frame array to store
-        """
+    def put(
+        self,
+        presentation_key: int,
+        frame: np.ndarray,
+        *,
+        presentation_time_seconds: Optional[float] = None,
+    ) -> None:
+        """Store a frame under its presentation key (PTS ticks), evicting if needed (thread-safe)."""
         with self._lock:
-            if frame_index in self._cache:
-                self._update_access_order(frame_index)
+            if presentation_key in self._cache:
+                self._update_access_order(presentation_key)
                 return
 
             stored = frame.copy()
             self._evict_if_needed(stored)
-            self._cache[frame_index] = stored
-            frame_size = self._calculate_frame_memory(stored)
-            self._frame_sizes[frame_index] = frame_size
-            self._current_memory_bytes += frame_size
-            self._access_order[frame_index] = None
-
-    def request_prefill_frame(
-        self,
-        strategy: PrefillStrategy,
-        frame_callback: Callable[[FrameResult], None],
-        decoder: VideoDecoder,
-    ) -> None:
-        """Request prefetching of frames according to strategy.
-
-        This method:
-        1. Cancels all pending prefetch requests
-        2. Captures the full strategy frame set (for overlap detection)
-        3. Fetches the first frame immediately and calls callback
-        4. Starts background prefetching of remaining frames
-
-        Args:
-            strategy: PrefillStrategy defining which frames to prefetch
-            frame_callback: Callback function that receives FrameResult objects
-            decoder: VideoDecoder to use for decoding frames
-        """
-        with self._lock:
-            self._cancel_pending_requests()
-
-            self._current_strategy = strategy
-            self._current_callback = frame_callback
-            self._current_decoder = decoder
-            self._current_decoder_metadata_total_frames = decoder.metadata.total_frames
-
-            protected_frames_list: List[int] = []
-            frame_generator = strategy.generate_protected_frames()
-
-            for frame_num in frame_generator:
-                protected_frames_list.append(frame_num)
-
-            self._protected_frames = protected_frames_list
-            self._protected_frames_set = set(protected_frames_list)
-
-        if not protected_frames_list:
-            return
-
-        self._sync_event.clear()
-        first_frame_num = protected_frames_list[0]
-        print_framedebug(
-            "FrameCache: request received for first_frame=%d "
-            "(total %d frames in request)" % (first_frame_num, len(protected_frames_list))
-        )
-        first_result = self._fetch_frame_sync(first_frame_num, decoder, False)
-        print_framedebug(
-            "FrameCache: first frame fulfilled frame_number=%d "
-            "status=%s has_frame=%s"
-            % (
-                first_result.frame_number,
-                first_result.status.name,
-                first_result.frame is not None,
+            ordinal = self._next_presentation_ordinal
+            self._next_presentation_ordinal += 1
+            self._cache[presentation_key] = _CacheEntry(
+                frame=stored,
+                presentation_time_seconds=presentation_time_seconds,
+                presentation_ordinal=ordinal,
             )
-        )
-        frame_callback(first_result)
-        print_framedebug("FrameCache: cache callback invoked")
+            frame_size = self._calculate_frame_memory(stored)
+            self._frame_sizes[presentation_key] = frame_size
+            self._current_memory_bytes += frame_size
+            self._access_order[presentation_key] = None
 
-        self._start_prefetch_thread_if_needed()
+    def has_presentation_key(self, presentation_key: int) -> bool:
+        """Check if a presentation key is currently cached (thread-safe)."""
+        with self._lock:
+            return presentation_key in self._cache
 
-        for frame_num in protected_frames_list[1:]:
+    def cached_presentation_keys(self) -> List[int]:
+        """Snapshot of presentation keys currently stored (diagnostics)."""
+        with self._lock:
+            return list(self._cache.keys())
+
+    # -- KDS PTS request service (L3) ------------------------------------------------------------
+
+    def attach_decoder(self, decoder: VideoDecoder) -> None:
+        """Bind the paired ``VideoDecoder`` for ``request_committed`` / ``request_preview``."""
+        self._decoder = decoder
+
+    def _require_decoder(self) -> VideoDecoder:
+        if self._decoder is None:
+            raise CacheCapacityError("No decoder attached; call attach_decoder() before requesting frames")
+        return self._decoder
+
+    @staticmethod
+    def _validate_request_key(target_pts_ticks: int) -> None:
+        if target_pts_ticks < 0:
+            raise InvalidPresentationKeyError(f"target_pts_ticks must be >= 0, got {target_pts_ticks}")
+
+    def request_committed(self, target_pts_ticks: int, *, lattice_target: bool = False) -> FrameResult:
+        """Committed PTS request: return the last cached picture with PTS <= target.
+
+        Cache hit when the KDS covering the target is already filled; otherwise seek to the
+        target's keyframe and ``fill_kds`` until a picture at or before the target is cached
+        (or end-of-file). The returned package carries lattice ``prev``/``next`` neighbours.
+
+        When ``lattice_target`` is True (frame-step neighbour PTS), the cache must hold that
+        exact presentation key or refill via KDS — floor-only hits between sparse lattice points
+        are not used.
+        """
+        self._validate_request_key(target_pts_ticks)
+        self.cancel_prefetch()
+        decoder = self._require_decoder()
+        metadata = decoder.metadata
+
+        floor_key = self._committed_cache_hit(target_pts_ticks, lattice_target=lattice_target)
+        if floor_key is not None:
+            return self._committed_frame_result(floor_key, metadata)
+
+        try:
+            with self._decoder_lock:
+                pictures = decoder.fill_kds(1, start_pts=target_pts_ticks)
+                self._insert_kds_pictures(pictures)
+                # Defensive: if the target lies beyond this KDS (next keyframe <= target), keep filling.
+                while (
+                    decoder.has_more_kds()
+                    and decoder.next_kds_start_pts() is not None
+                    and decoder.next_kds_start_pts() <= target_pts_ticks  # type: ignore[operator]
+                ):
+                    pictures = decoder.fill_kds(1)
+                    self._insert_kds_pictures(pictures)
+        except SeekError as e:
+            return self._error_result(target_pts_ticks, FrameRequestStatus.SEEK_ERROR, e)
+        except DecodeError as e:
+            return self._error_result(target_pts_ticks, FrameRequestStatus.DECODE_ERROR, e)
+
+        floor = self._best_cached_presentation_key_at_or_before(target_pts_ticks)
+        if floor is None:
+            self._maybe_insert_stream_anchor_shim(target_pts_ticks, metadata)
+            floor = self._best_cached_presentation_key_at_or_before(target_pts_ticks)
+        if floor is None:
+            return self._error_result(
+                target_pts_ticks,
+                FrameRequestStatus.OUT_OF_RANGE,
+                ValueError(f"No cached picture at or before PTS {target_pts_ticks} after fill"),
+            )
+        self._protect_playhead_kds(floor)
+        return self._committed_frame_result(floor, metadata)
+
+    def request_preview(self, target_pts_ticks: int) -> FrameResult:
+        """Keyframes-only PTS request (slider drag): decode only the landing keyframe, no fill_kds."""
+        self._validate_request_key(target_pts_ticks)
+        self.cancel_prefetch()
+        decoder = self._require_decoder()
+        metadata = decoder.metadata
+        try:
+            with self._decoder_lock:
+                keyframe = decoder.seek_to_keyframe(target_pts_ticks)
+            self._insert_decoded_picture(keyframe)
+        except SeekError as e:
+            return self._error_result(target_pts_ticks, FrameRequestStatus.SEEK_ERROR, e)
+        except DecodeError as e:
+            return self._error_result(target_pts_ticks, FrameRequestStatus.DECODE_ERROR, e)
+
+        floor = self._best_cached_presentation_key_at_or_before(target_pts_ticks)
+        if floor is None:
+            self._maybe_insert_stream_anchor_shim(target_pts_ticks, metadata)
+            floor = self._best_cached_presentation_key_at_or_before(target_pts_ticks)
+        if floor is None:
+            return self._error_result(
+                target_pts_ticks,
+                FrameRequestStatus.OUT_OF_RANGE,
+                ValueError(f"No keyframe at or before PTS {target_pts_ticks}"),
+            )
+        return self._committed_frame_result(floor, metadata)
+
+    def prefetch_ranges(self, strategy: PrefillStrategy, decoder: VideoDecoder) -> None:
+        """Background fill of a strategy's bounded PTS ranges via the decoder's KDS coverage.
+
+        Fills ranges in priority order, stopping on cancellation or when the cache is full.
+        Keys filled here are protected from eviction while the strategy is active. Honors a
+        cancellation already signalled by ``cancel_prefetch``; ``start_background_prefetch`` clears
+        the flag before launching a fresh burst.
+        """
+        ranges = strategy.prefill_ranges()
+        protected: List[int] = []
+        for pts_range in ranges:
             if self._cancellation_event.is_set():
                 break
-            self._prefetch_queue.put(frame_num)
+            if self.cache_size() >= self.max_memory_bytes:
+                break
+            try:
+                with self._decoder_lock:
+                    pictures = decoder.cover_pts_range(pts_range.start_pts, pts_range.end_pts)
+            except (SeekError, DecodeError):
+                break
+            self._insert_kds_pictures(pictures, single_kds=False)
+            protected.extend(picture.presentation_key for picture in pictures)
+        if protected:
+            self._add_protected_keys(protected)
 
-        self._prefetch_queue.put(None)
+    def start_background_prefetch(self, strategy: PrefillStrategy, decoder: VideoDecoder) -> None:
+        """Submit a prefetch strategy for background fill on a worker thread.
+
+        Non-blocking for the caller. If a prior burst is still running, this call is a no-op
+        (L2 re-submits after the next committed delivery). ``cancel_prefetch`` signals stop and
+        joins the worker.
+        """
+        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
+            return
+        self._cancellation_event.clear()
+
+        def worker() -> None:
+            self.prefetch_ranges(strategy, decoder)
+
+        self._prefetch_thread = threading.Thread(
+            target=worker,
+            name=f"frame-cache-prefetch-{self.source_id}",
+            daemon=True,
+        )
+        self._prefetch_thread.start()
+
+    def cancel_prefetch(self) -> None:
+        """Signal in-flight background prefetch to stop without clearing cached pictures."""
+        self._cancellation_event.set()
+        self._join_prefetch_worker()
+
+    def _join_prefetch_worker(self) -> None:
+        thread = self._prefetch_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=_PREFETCH_JOIN_TIMEOUT_S)
+        self._prefetch_thread = None
+
+    def _has_cached_key_strictly_greater(self, target_pts_ticks: int) -> bool:
+        with self._lock:
+            return any(key > target_pts_ticks for key in self._cache)
+
+    def _committed_cache_hit(self, target_pts_ticks: int, *, lattice_target: bool) -> Optional[int]:
+        """Return a cached presentation key when committed selection needs no decode.
+
+        ``lattice_target`` (frame-step neighbour PTS) requires an exact cache key match.
+        Otherwise use the last cached picture with PTS <= target when the filled span
+        already covers that selection (including sparse lattice gaps).
+        """
+        if lattice_target:
+            return target_pts_ticks if self.has_presentation_key(target_pts_ticks) else None
+
+        if self.has_presentation_key(target_pts_ticks):
+            return target_pts_ticks
+
+        floor = self._best_cached_presentation_key_at_or_before(target_pts_ticks)
+        if floor is None:
+            return None
+
+        if not self._has_cached_key_strictly_greater(target_pts_ticks):
+            return floor if floor <= target_pts_ticks else None
+
+        if floor < target_pts_ticks:
+            _, next_key = self._lattice_neighbours(floor)
+            if next_key is not None and next_key > target_pts_ticks:
+                return floor
+
+        return floor
+
+    def _lattice_neighbours(self, presentation_key: int) -> Tuple[Optional[int], Optional[int]]:
+        """Greatest cached PTS strictly below and least cached PTS strictly above ``presentation_key``."""
+        with self._lock:
+            keys = sorted(self._cache.keys())
+        prev_key: Optional[int] = None
+        next_key: Optional[int] = None
+        for key in keys:
+            if key < presentation_key:
+                prev_key = key
+            elif key > presentation_key:
+                next_key = key
+                break
+        return prev_key, next_key
+
+    def _insert_kds_pictures(self, pictures: List[DecodedPicture], *, single_kds: bool = True) -> None:
+        """Insert decoded pictures; track largest single-KDS picture count for the capacity floor."""
+        for picture in pictures:
+            self._insert_decoded_picture(picture)
+        if single_kds and pictures:
+            self._largest_gop_pictures = max(self._largest_gop_pictures, len(pictures))
+
+    def _committed_frame_result(self, floor_key: int, metadata: VideoMetadata) -> FrameResult:
+        entry = self._cache_entry_for_presentation_key(floor_key)
+        frame = self.get(floor_key)
+        resolved_time = entry.presentation_time_seconds if entry is not None else None
+        ordinal = entry.presentation_ordinal if entry is not None else -1
+        prev_key, next_key = self._lattice_neighbours(floor_key)
+        return FrameResult(
+            frame=frame,
+            status=FrameRequestStatus.SUCCESS,
+            error=None,
+            presentation_key=floor_key,
+            resolved_presentation_time_seconds=resolved_time,
+            presentation_ordinal=ordinal,
+            prev_presentation_pts=prev_key,
+            next_presentation_pts=next_key,
+        )
+
+    def _error_result(self, target_pts_ticks: int, status: FrameRequestStatus, error: Exception) -> FrameResult:
+        return FrameResult(
+            frame=None,
+            status=status,
+            error=error,
+            presentation_key=target_pts_ticks,
+        )
+
+    def _protect_playhead_kds(self, floor_key: int) -> None:
+        """Protect the KDS spanning the committed playhead (its prev/next neighbours) from eviction."""
+        prev_key, next_key = self._lattice_neighbours(floor_key)
+        keys = [key for key in (prev_key, floor_key, next_key) if key is not None]
+        with self._lock:
+            self._protected_presentation_keys = keys
+            self._protected_presentation_keys_set = set(keys)
+
+    def _add_protected_keys(self, keys: List[int]) -> None:
+        with self._lock:
+            for key in keys:
+                if key not in self._protected_presentation_keys_set:
+                    self._protected_presentation_keys.append(key)
+                    self._protected_presentation_keys_set.add(key)
+
+    def capacity_floor_frames(self) -> int:
+        """Minimum pictures the cache should retain per stream (>= 1.5x largest observed GOP)."""
+        return math.ceil(CACHE_CAPACITY_FLOOR_MULTIPLIER * self._largest_gop_pictures)
+
+    def capacity_target_frames(self) -> int:
+        """Target pictures the cache should retain per stream (~2x largest observed GOP)."""
+        return math.ceil(CACHE_CAPACITY_TARGET_MULTIPLIER * self._largest_gop_pictures)
 
     def invalidate(self) -> None:
-        """Clear all cached frames (thread-safe)."""
+        """Clear all cached frames (thread-safe). Media-lifecycle only (load/replace, Close Videos)."""
         with self._lock:
             self._cache.clear()
             self._access_order = OrderedDict()
-            self._protected_frames.clear()
-            self._protected_frames_set.clear()
+            self._protected_presentation_keys.clear()
+            self._protected_presentation_keys_set.clear()
             self._frame_sizes.clear()
             self._current_memory_bytes = 0
+            self._largest_gop_pictures = 0
+            self._next_presentation_ordinal = 0
 
     def prepare_for_decoder_close(self) -> None:
-        """Stop the prefetch thread before closing the paired VideoDecoder (reload path).
+        """Stop background prefetch and detach the decoder before closing it (reload path).
 
-        Does not set the permanent shutdown flag; a new request_prefill_frame can start
-        a fresh worker thread afterward.
+        Does not clear the cache (retention policy); a fresh decoder can be attached afterward.
         """
-        self._cancellation_event.set()
-        self._sync_event.set()
-        while True:
-            try:
-                self._prefetch_queue.get_nowait()
-            except queue.Empty:
-                break
-        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
-            self._prefetch_queue.put(None)
-            self._prefetch_thread.join(timeout=15.0)
-        self._prefetch_thread = None
-        with self._lock:
-            self._current_decoder = None
-            self._current_callback = None
-        self._cancellation_event.clear()
-        self._sync_event.clear()
+        self.cancel_prefetch()
+        self._decoder = None
 
     def close(self) -> None:
-        """Permanent shutdown: stop prefetch and clear cache (call before process exit)."""
-        self._shutdown_event.set()
-        self._sync_event.set()
-        with self._lock:
-            self._current_decoder = None
-            self._current_callback = None
-            self._current_strategy = None
-        while True:
-            try:
-                self._prefetch_queue.get_nowait()
-            except queue.Empty:
-                break
-        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
-            self._prefetch_queue.put(None)
-            self._prefetch_thread.join(timeout=15.0)
-        self._prefetch_thread = None
+        """Permanent shutdown: stop prefetch, detach decoder, clear cache (before process exit)."""
+        self.cancel_prefetch()
+        self._decoder = None
         self.invalidate()
 
-    def signal_sync_complete(self) -> None:
-        """Signal that synchronization is complete and background prefetch worker can proceed.
-
-        This method is called by PlaybackController when both frame caches have delivered
-        their first frames. The background prefetch worker waits for this signal before
-        processing queued frames, ensuring both videos are synchronized before any
-        additional prefetching occurs.
-
-        If called after cancellation (new request arrived), this has no effect as the
-        worker has already been cancelled.
-        """
-        if not self._cancellation_event.is_set():
-            self._sync_event.set()
-
-    def _cancel_pending_requests(self) -> None:
-        """Cancel all pending prefetch requests."""
-        self._cancellation_event.set()
-        self._sync_event.set()
-        while not self._prefetch_queue.empty():
-            try:
-                self._prefetch_queue.get_nowait()
-            except queue.Empty:
-                break
-        self._cancellation_event.clear()
-        self._sync_event.clear()
-
-    def _start_prefetch_thread_if_needed(self) -> None:
-        """Start the background prefetch thread if not already running."""
-        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
-            return
-
-        self._prefetch_thread = threading.Thread(target=self._prefetch_worker, daemon=True)
-        self._prefetch_thread.start()
-
-    def _prefetch_worker(self) -> None:
-        """Background worker thread that processes prefetch queue."""
-        while not self._shutdown_event.is_set():
-            if not self._sync_event.is_set():
-                if not self._sync_event.wait(timeout=0.1):
-                    continue
-
-            try:
-                frame_num = self._prefetch_queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
-
-            if frame_num is None:
-                break
-
-            if self._cancellation_event.is_set():
-                continue
-
-            with self._lock:
-                decoder = self._current_decoder
-                callback = self._current_callback
-
-            if decoder is None or callback is None:
-                continue
-
-            self._prefetch_semaphore.acquire()
-            try:
-                result = self._fetch_frame_sync(frame_num, decoder, True)
-            finally:
-                self._prefetch_semaphore.release()
-
-            if self._cancellation_event.is_set():
-                continue
-
-            # Prefetched frames are only stored in cache; do not invoke the
-            # callback. The callback is only for the first frame (delivered
-            # synchronously in request_prefill_frame).
-            if result.status == FrameRequestStatus.CANCELLED:
-                continue
-            # SUCCESS: frame already put in cache by _fetch_frame_sync
-            # Error statuses: drop; first-frame errors were reported synchronously
-
-    def debug_mark_frame_unique(self, frame: np.ndarray, frame_index: int = 0) -> np.ndarray:
+    def debug_mark_frame_unique(self, frame: np.ndarray, seed: int = 0) -> np.ndarray:
         """Return a copy of the frame with the top-left ninth filled with random pixels.
 
-        The modified region is the intersection of the top third and left third of the
-        frame, so each returned frame is visually unique for debugging (e.g. to rule
-        out identical decoded frames).
-
-        Args:
-            frame: Cached frame array, shape (height, width, 3), dtype uint8.
-            frame_index: Optional; if provided, used to seed RNG so the same index
-                always gets the same marker (deterministic per frame).
-
-        Returns:
-            A copy of the frame with the top-left region overwritten by random RGB.
+        The modified region is the intersection of the top third and left third of the frame, so
+        each returned frame is visually unique for debugging (e.g. to rule out identical frames).
         """
         out = np.ascontiguousarray(frame.copy())
         h, w = out.shape[0], out.shape[1]
         top_third_h = max(1, h // DEBUG_UNIQUE_FRACTION)
         left_third_w = max(1, w // DEBUG_UNIQUE_FRACTION)
-        rng = np.random.default_rng(frame_index)
+        rng = np.random.default_rng(seed)
         out[0:top_third_h, 0:left_third_w, :] = rng.integers(0, 256, (top_third_h, left_third_w, 3), dtype=np.uint8)
         return out
 
-    def _attempt_to_cache_frame(
-        self, frame_index: int, decoder: VideoDecoder
-    ) -> Tuple[FrameRequestStatus, Optional[Exception]]:
-        try:
-            with self._decoder_lock:
-                decode_result = decoder.decode_frame_operation(frame_index)
-            for decoded_frame_index, decoded_frame in decode_result.decoded_frames:
-                self.put(decoded_frame_index, decoded_frame)
-            return FrameRequestStatus.SUCCESS, None
-        except SeekError as e:
-            return FrameRequestStatus.SEEK_ERROR, e
-        except DecodeError as e:
-            return FrameRequestStatus.DECODE_ERROR, e
-        except ValueError as e:
-            if "out of range" in str(e).lower():
-                return FrameRequestStatus.OUT_OF_RANGE, e
-            return FrameRequestStatus.DECODE_ERROR, e
-
-    def _fetch_frame_sync(self, frame_index: int, decoder: VideoDecoder, is_prefetch: bool) -> FrameResult:
-        """Fetch a frame synchronously, handling all error cases.
-
-        Args:
-            frame_index: Frame index to fetch
-            decoder: VideoDecoder to use
-
-        Returns:
-            FrameResult with appropriate status
-        """
-        if frame_index < 0 or frame_index >= self._current_decoder_metadata_total_frames:
-            return FrameResult(
-                frame_number=frame_index,
-                frame=None,
-                status=FrameRequestStatus.OUT_OF_RANGE,
-                error=ValueError(f"Frame index {frame_index} out of range"),
-            )
-
-        dec_status: FrameRequestStatus = FrameRequestStatus.SUCCESS
-        dec_err: Optional[Exception] = None
-
-        if not self.has_frame(frame_index) or DEBUG_SKIP_CACHE_ENTIRELY:
-            if not is_prefetch:
-                print_framedebug("CACHE MISS")
-            dec_status, dec_err = self._attempt_to_cache_frame(frame_index, decoder)
-
-            if dec_status != FrameRequestStatus.SUCCESS:
-                return FrameResult(
-                    frame_number=frame_index,
-                    frame=None,
-                    status=dec_status,
-                    error=dec_err,
-                )
-
-        cached_frame = self.get(frame_index)
-        if cached_frame is None:
-            raise ValueError("It's not my fault!  cache says it filled but it didn't")
-
-        if self._cancellation_event.is_set():
-            return FrameResult(
-                frame_number=frame_index,
-                frame=None,
-                status=FrameRequestStatus.CANCELLED,
-                error=None,
-            )
-
-        return FrameResult(
-            frame_number=frame_index,
-            frame=self.debug_mark_frame_unique(cached_frame, frame_index)
-            if DEBUG_FORCE_UNIQUE_FRAMES
-            else cached_frame,
-            status=FrameRequestStatus.SUCCESS,
-            error=None,
+    def _insert_decoded_picture(self, picture: DecodedPicture) -> None:
+        """Insert one decoded picture under its presentation key."""
+        self.put(
+            picture.presentation_key,
+            picture.frame,
+            presentation_time_seconds=picture.presentation_time_seconds,
         )
 
-    def _update_access_order(self, frame_index: int) -> None:
-        """Update LRU access order for a frame (must be called with lock held).
+    def _best_cached_presentation_key_at_or_before(self, target_pts_ticks: int) -> Optional[int]:
+        """Largest cached presentation key with PTS <= ``target_pts_ticks``."""
+        with self._lock:
+            candidates = [key for key in self._cache if key <= target_pts_ticks]
+            if not candidates:
+                return None
+            return max(candidates)
 
-        Args:
-            frame_index: Frame index that was accessed
+    def _maybe_insert_stream_anchor_shim(self, target_pts_ticks: int, metadata: VideoMetadata) -> bool:
+        """Synthesize a cache entry at ``stream_start_pts`` when the anchor has no floor picture.
+
+        After the first KDS fill (committed) or keyframe landing (preview) at the stream open
+        anchor, the committed inequality rule may find no picture with PTS <= ``stream_start_pts``
+        because the first decoded pictures sit strictly above the anchor (common when
+        ``stream_start_pts`` is 0 but the first presentation PTS is 1+). Copy the raster of the
+        lowest PTS from that fill into a synthetic entry keyed at ``stream_start_pts`` with
+        anchor-relative overlay time 0.0. Does not apply to mid-timeline targets.
         """
-        if frame_index in self._access_order:
-            self._access_order.move_to_end(frame_index)
+        anchor = metadata.stream_start_pts
+        if target_pts_ticks != anchor:
+            return False
+        if self.has_presentation_key(anchor):
+            return False
+        with self._lock:
+            if not self._cache:
+                return False
+            min_key = min(self._cache.keys())
+        if min_key <= anchor:
+            return False
+        source_frame = self.get(min_key)
+        if source_frame is None:
+            return False
+        self.put(anchor, source_frame, presentation_time_seconds=0.0)
+        return True
+
+    def _cache_entry_for_presentation_key(self, presentation_key: int) -> Optional[_CacheEntry]:
+        with self._lock:
+            return self._cache.get(presentation_key)
+
+    def _update_access_order(self, presentation_key: int) -> None:
+        """Update LRU access order for a frame (must be called with lock held)."""
+        if presentation_key in self._access_order:
+            self._access_order.move_to_end(presentation_key)
         else:
-            self._access_order[frame_index] = None
+            self._access_order[presentation_key] = None
+
+    def _is_presentation_key_protected(self, presentation_key: int) -> bool:
+        return presentation_key in self._protected_presentation_keys_set
 
     def _evict_if_needed(self, new_frame: np.ndarray) -> None:
-        """Evict frames if cache limits are exceeded, using LRU but skipping protected frames (must be called with lock held).
+        """Evict frames if cache limits are exceeded, using LRU but skipping protected frames.
 
-        If all frames are protected and capacity is exceeded, evicts the lowest priority
-        (last in sequence) protected frames.
-
-        Args:
-            new_frame: New frame being added (for memory calculation)
+        Must be called with the lock held. If all frames are protected and capacity is exceeded,
+        evicts the lowest priority (last in sequence) protected frames.
         """
         new_frame_memory = self._calculate_frame_memory(new_frame)
 
@@ -441,85 +519,63 @@ class FrameCache:
             if not self._access_order:
                 break
 
-            oldest_frame_index = self._find_evictable_frame()
-            if oldest_frame_index is None:
-                oldest_frame_index = self._find_lowest_priority_protected_frame()
-                if oldest_frame_index is None:
+            oldest_presentation_key = self._find_evictable_presentation_key()
+            if oldest_presentation_key is None:
+                oldest_presentation_key = self._find_lowest_priority_protected_presentation_key()
+                if oldest_presentation_key is None:
                     break
 
-            self._remove_cached_frame(oldest_frame_index)
+            self._remove_cached_frame(oldest_presentation_key)
 
-    def _find_evictable_frame(self) -> Optional[int]:
-        """Find the least recently used frame that is not protected (must be called with lock held).
-
-        Returns:
-            Frame index to evict, or None if all frames are protected
-        """
+    def _find_evictable_presentation_key(self) -> Optional[int]:
+        """Find the least recently used unprotected frame (must be called with lock held)."""
         if not self._access_order:
             return None
-        for frame_index in self._access_order:
-            if frame_index not in self._protected_frames_set:
-                return frame_index
+        for presentation_key in self._access_order:
+            if not self._is_presentation_key_protected(presentation_key):
+                return presentation_key
         return None
 
-    def _find_lowest_priority_protected_frame(self) -> Optional[int]:
-        """Find the lowest priority protected frame (last in sequence) that is in cache (must be called with lock held).
-
-        Returns:
-            Frame index to evict, or None if no protected frames are cached
-        """
-        for frame_index in reversed(self._protected_frames):
-            if frame_index in self._cache:
-                return frame_index
+    def _find_lowest_priority_protected_presentation_key(self) -> Optional[int]:
+        """Find the lowest priority protected frame still in cache (must be called with lock held)."""
+        for presentation_key in reversed(self._protected_presentation_keys):
+            if presentation_key in self._cache:
+                return presentation_key
         return None
 
     def _calculate_frame_memory(self, frame: np.ndarray) -> int:
-        """Calculate memory usage of a frame in bytes.
-
-        Args:
-            frame: Frame array
-
-        Returns:
-            Memory usage in bytes
-        """
+        """Memory usage of a frame in bytes."""
         return frame.nbytes
 
     def _calculate_total_memory(self) -> int:
-        """Calculate total memory usage of cached frames in bytes (must be called with lock held).
-
-        Returns:
-            Total memory usage in bytes
-        """
+        """Total memory usage of cached frames in bytes (must be called with lock held)."""
         return self._current_memory_bytes
 
-    def _remove_cached_frame(self, frame_index: int) -> None:
+    def _remove_cached_frame(self, presentation_key: int) -> None:
         """Remove a frame and all related bookkeeping (must be called with lock held)."""
-        if frame_index in self._cache:
-            del self._cache[frame_index]
-        if frame_index in self._access_order:
-            del self._access_order[frame_index]
-        frame_size = self._frame_sizes.pop(frame_index, 0)
+        self._cache.pop(presentation_key, None)
+        if presentation_key in self._access_order:
+            del self._access_order[presentation_key]
+        frame_size = self._frame_sizes.pop(presentation_key, 0)
         self._current_memory_bytes = max(0, self._current_memory_bytes - frame_size)
-        if frame_index in self._protected_frames_set:
-            self._protected_frames_set.remove(frame_index)
-            self._protected_frames = [idx for idx in self._protected_frames if idx != frame_index]
+        if presentation_key in self._protected_presentation_keys_set:
+            self._protected_presentation_keys_set.remove(presentation_key)
+            self._protected_presentation_keys = [
+                key for key in self._protected_presentation_keys if key != presentation_key
+            ]
 
     def num_entries(self) -> int:
-        """Return the number of frames currently stored in the cache (thread-safe)."""
+        """Number of frames currently stored in the cache (thread-safe)."""
         with self._lock:
             return len(self._cache)
 
     def cache_size(self) -> int:
-        """Return the total space used by the cache in bytes (thread-safe)."""
+        """Total space used by the cache in bytes (thread-safe)."""
         with self._lock:
             return self._current_memory_bytes
 
     def num_free_entries(self) -> int:
-        """Return the number of additional frames that can be inserted before exceeding memory limit (thread-safe).
-
-        This estimate is based on the current available bytes and the average size of cached frames.
-        If no frames are cached, returns float('inf').
-        """
+        """Estimated additional frames that fit before exceeding the memory limit (thread-safe)."""
         with self._lock:
             total_bytes_used = self._calculate_total_memory()
             available_bytes = self.max_memory_bytes - total_bytes_used
@@ -532,26 +588,7 @@ class FrameCache:
 
             return int(available_bytes // avg_frame_bytes)
 
-    def get_missing_frames(self, frame_indices: Set[int]) -> Set[int]:
-        """Get frame indices that are not currently cached (thread-safe).
-
-        Args:
-            frame_indices: Set of frame indices to check
-
-        Returns:
-            Set of frame indices that are not in the cache
-        """
+    def get_missing_presentation_keys(self, presentation_keys: Set[int]) -> Set[int]:
+        """Return presentation keys from ``presentation_keys`` that are not cached."""
         with self._lock:
-            return frame_indices - set(self._cache.keys())
-
-    def has_frame(self, frame_index: int) -> bool:
-        """Check if a frame is currently cached (thread-safe).
-
-        Args:
-            frame_index: Frame index to check
-
-        Returns:
-            True if the frame is cached, False otherwise
-        """
-        with self._lock:
-            return frame_index in self._cache
+            return {key for key in presentation_keys if key not in self._cache}

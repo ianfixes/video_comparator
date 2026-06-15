@@ -1,4 +1,4 @@
-"""Unit tests for VideoDecoder class."""
+"""Unit tests for VideoDecoder class (PTS-only API)."""
 
 import unittest
 from pathlib import Path
@@ -8,24 +8,42 @@ import numpy as np
 
 from video_comparator.decode.video_decoder import UnsupportedFormatError, VideoDecoder
 from video_comparator.media.video_metadata import VideoMetadata
+from video_comparator.sync.presentation_ticks import presentation_pts_ticks_from_seconds
+
+# Live normative fixtures (see tests/sample_data/README.md); bare ``.avi`` names are stale.
+_LIVE_SAMPLES = (
+    "file_example_AVI_640_800kB_12fps_with_1s_black.mp4",
+    "file_example_AVI_480_750kB_24fps_with_1s_black.mp4",
+)
+
+
+def _sample_video(sample_dir: Path) -> Path:
+    """First available live sample; falls back to a non-existent path so callers skip cleanly."""
+    for name in _LIVE_SAMPLES:
+        candidate = sample_dir / name
+        if candidate.exists():
+            return candidate
+    return sample_dir / "file_example_AVI_480_750kB.avi"
+
+
+def _pts_for_nominal_index(metadata: VideoMetadata, frame_index: int) -> int:
+    seconds = frame_index / metadata.fps
+    return presentation_pts_ticks_from_seconds(seconds, metadata, stream_start_pts=metadata.stream_start_pts)
 
 
 class TestVideoDecoder(unittest.TestCase):
     """Test cases for VideoDecoder class."""
 
     def setUp(self) -> None:
-        """Set up test fixtures."""
         self.sample_data_dir = Path(__file__).parent / "sample_data"
 
     def test_container_opening_with_valid_video_file(self) -> None:
-        """Test container opening with valid video file."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
+        avi_file = _sample_video(self.sample_data_dir)
         if not avi_file.exists():
             self.skipTest(f"Test video file not found: {avi_file}")
 
         metadata = VideoMetadata.from_path(avi_file)
         decoder = VideoDecoder(metadata)
-
         try:
             decoder._ensure_open()
             self.assertIsNotNone(decoder._container)
@@ -34,7 +52,6 @@ class TestVideoDecoder(unittest.TestCase):
             decoder.close()
 
     def test_container_opening_with_invalid_file_raises_error(self) -> None:
-        """Test container opening with invalid file raises error."""
         invalid_file = Path("/nonexistent/file.avi")
         metadata = VideoMetadata(
             file_path=invalid_file,
@@ -46,12 +63,10 @@ class TestVideoDecoder(unittest.TestCase):
             total_frames=300,
             time_base=0.001,
         )
-
         with self.assertRaises(FileNotFoundError):
             VideoDecoder(metadata)
 
     def test_container_opening_with_none_file_path_raises_error(self) -> None:
-        """Test container opening with None file_path raises error."""
         metadata = VideoMetadata(
             file_path=None,
             duration=10.0,
@@ -62,21 +77,17 @@ class TestVideoDecoder(unittest.TestCase):
             total_frames=300,
             time_base=0.001,
         )
-
         with self.assertRaises(ValueError) as context:
             VideoDecoder(metadata)
-
         self.assertIn("file_path", str(context.exception))
 
     def test_video_stream_detection_and_selection(self) -> None:
-        """Test video stream detection and selection."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
+        avi_file = _sample_video(self.sample_data_dir)
         if not avi_file.exists():
             self.skipTest(f"Test video file not found: {avi_file}")
 
         metadata = VideoMetadata.from_path(avi_file)
         decoder = VideoDecoder(metadata)
-
         try:
             decoder._ensure_open()
             self.assertIsNotNone(decoder._video_stream)
@@ -85,364 +96,36 @@ class TestVideoDecoder(unittest.TestCase):
         finally:
             decoder.close()
 
-    def test_seek_to_first_frame(self) -> None:
-        """Test seek to first frame."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            decoder.seek_to_frame(0)
-            frame = decoder.decode_frame(0)
-            self.assertIsInstance(frame, np.ndarray)
-            self.assertEqual(len(frame.shape), 3)
-            self.assertEqual(frame.shape[2], 3)
-        finally:
-            decoder.close()
-
-    def test_seek_to_last_frame(self) -> None:
-        """Test seek to last frame."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            last_frame = metadata.total_frames - 1
-            decoder.seek_to_frame(last_frame)
-            frame = decoder.decode_frame(last_frame)
-            self.assertIsInstance(frame, np.ndarray)
-            self.assertEqual(len(frame.shape), 3)
-            self.assertEqual(frame.shape[2], 3)
-        finally:
-            decoder.close()
-
-    def test_seek_to_middle_frame(self) -> None:
-        """Test seek to middle frame."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            middle_frame = metadata.total_frames // 2
-            decoder.seek_to_frame(middle_frame)
-            frame = decoder.decode_frame(middle_frame)
-            self.assertIsInstance(frame, np.ndarray)
-            self.assertEqual(len(frame.shape), 3)
-            self.assertEqual(frame.shape[2], 3)
-        finally:
-            decoder.close()
-
-    def test_frame_accurate_seek_by_frame_index(self) -> None:
-        """Test frame-accurate seek by frame index verifies exact frame returned."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            frame_index = 100
-            frame1 = decoder.decode_frame(frame_index)
-            frame2 = decoder.decode_frame(frame_index)
-
-            self.assertIsInstance(frame1, np.ndarray)
-            self.assertIsInstance(frame2, np.ndarray)
-            np.testing.assert_array_equal(frame1, frame2)
-        finally:
-            decoder.close()
-
-    def test_frame_accurate_seek_by_timestamp(self) -> None:
-        """Test frame-accurate seek by timestamp verifies correct frame for timestamp."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            timestamp = 5.0
-            frame1 = decoder.decode_frame_at_timestamp(timestamp)
-            frame2 = decoder.decode_frame_at_timestamp(timestamp)
-
-            self.assertIsInstance(frame1, np.ndarray)
-            self.assertIsInstance(frame2, np.ndarray)
-            np.testing.assert_array_equal(frame1, frame2)
-
-            expected_frame_index = int(timestamp * metadata.fps)
-            expected_frame_index = min(expected_frame_index, metadata.total_frames - 1)
-            frame_by_index = decoder.decode_frame(expected_frame_index)
-            np.testing.assert_array_equal(frame1, frame_by_index)
-        finally:
-            decoder.close()
-
-    def test_seek_to_timestamp(self) -> None:
-        """Test seek to timestamp."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            timestamp = metadata.duration / 2.0
-            decoder.seek_to_timestamp(timestamp)
-            frame = decoder.decode_frame_at_timestamp(timestamp)
-            self.assertIsInstance(frame, np.ndarray)
-        finally:
-            decoder.close()
-
-    def test_seek_to_timestamp_out_of_range_raises_error(self) -> None:
-        """Test seek to timestamp out of range raises error."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            with self.assertRaises(ValueError) as context:
-                decoder.seek_to_timestamp(metadata.duration + 1.0)
-
-            self.assertIn("out of range", str(context.exception))
-        finally:
-            decoder.close()
-
-    def test_seek_to_frame_out_of_range_raises_error(self) -> None:
-        """Test seek to frame out of range raises error."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            with self.assertRaises(ValueError) as context:
-                decoder.seek_to_frame(metadata.total_frames)
-
-            self.assertIn("out of range", str(context.exception))
-        finally:
-            decoder.close()
-
-    def test_frame_decoding_returns_numpy_array_with_correct_shape(self) -> None:
-        """Test frame decoding returns NumPy array with correct shape."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            frame = decoder.decode_frame(0)
-            self.assertIsInstance(frame, np.ndarray)
-            self.assertEqual(len(frame.shape), 3)
-            self.assertEqual(frame.shape[0], metadata.height)
-            self.assertEqual(frame.shape[1], metadata.width)
-            self.assertEqual(frame.shape[2], 3)
-        finally:
-            decoder.close()
-
-    def test_frame_decoding_returns_correct_pixel_format(self) -> None:
-        """Test frame decoding returns correct pixel format (RGB)."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            frame = decoder.decode_frame(0)
-            self.assertIsInstance(frame, np.ndarray)
-            self.assertEqual(frame.dtype, np.uint8)
-            self.assertEqual(frame.shape[2], 3)
-
-            pixel = frame[0, 0]
-            self.assertEqual(len(pixel), 3)
-            self.assertTrue(all(0 <= val <= 255 for val in pixel))
-        finally:
-            decoder.close()
-
-    def test_seek_with_different_avi_file(self) -> None:
-        """Test seek with videos of different framerates."""
-        avi_file = self.sample_data_dir / "file_example_AVI_640_800kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            middle_frame = metadata.total_frames // 2
-            frame = decoder.decode_frame(middle_frame)
-            self.assertIsInstance(frame, np.ndarray)
-            self.assertEqual(frame.shape[0], metadata.height)
-            self.assertEqual(frame.shape[1], metadata.width)
-        finally:
-            decoder.close()
-
-    def test_decode_operation_surfaces_target_and_intermediates(self) -> None:
-        """Decoder operation should expose decoded intermediates and requested frame."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            frame_index = 50
-            result = decoder.decode_frame_operation(frame_index)
-            self.assertTrue(result.decoded_frames)
-            self.assertEqual(result.decoded_frames[-1][0], frame_index)
-            np.testing.assert_array_equal(result.decoded_frames[-1][1], result.requested_frame)
-        finally:
-            decoder.close()
-
-    def test_decode_operation_prefers_local_forward_decode_for_nearby_targets(self) -> None:
-        """Nearby forward requests should avoid an extra seek."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-        metadata = VideoMetadata.from_path(avi_file)
-        mock_stream = MagicMock()
-        mock_stream.time_base = 1.0 / 30.0
-        mock_stream.start_time = 0
-
-        frame_a = MagicMock()
-        frame_a.pts = 0
-        frame_a.to_ndarray.return_value = np.zeros((2, 2, 3), dtype=np.uint8)
-        frame_b = MagicMock()
-        frame_b.pts = 1
-        frame_b.to_ndarray.return_value = np.ones((2, 2, 3), dtype=np.uint8)
-        frame_c = MagicMock()
-        frame_c.pts = 2
-        frame_c.to_ndarray.return_value = np.full((2, 2, 3), 2, dtype=np.uint8)
-
-        mock_container = MagicMock()
-        mock_container.decode.side_effect = [[frame_a], [frame_b, frame_c]]
-
-        with patch.object(VideoDecoder, "_ensure_open") as mock_ensure_open:
-            decoder = VideoDecoder(metadata)
-            decoder._container = mock_container
-            decoder._video_stream = mock_stream
-            with patch.object(decoder, "seek_to_frame") as mock_seek:
-                decoder.decode_frame_operation(0)
-                decoder.decode_frame_operation(2)
-
-            mock_ensure_open.assert_called()
-            self.assertEqual(mock_seek.call_count, 1)
-
-    def test_successive_frames_yield_different_images(self) -> None:
-        """Decoding two successive frames must yield different images (frame-accurate decode)."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        if metadata.total_frames < 2:
-            self.skipTest("Test video has fewer than 2 frames")
-        decoder = VideoDecoder(metadata)
-
-        try:
-            frame0 = decoder.decode_frame(0)
-            frame1 = decoder.decode_frame(1)
-            self.assertIsInstance(frame0, np.ndarray)
-            self.assertIsInstance(frame1, np.ndarray)
-            self.assertEqual(frame0.shape, frame1.shape)
-            self.assertFalse(
-                np.array_equal(frame0, frame1),
-                "Frame 0 and frame 1 must differ (decoder must decode forward to requested frame, not return keyframe only)",
-            )
-        finally:
-            decoder.close()
-
-    def test_decode_frame_at_timestamp_out_of_range_raises_error(self) -> None:
-        """Test decode_frame_at_timestamp with out of range timestamp raises error."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            with self.assertRaises(ValueError) as context:
-                decoder.decode_frame_at_timestamp(metadata.duration + 1.0)
-
-            self.assertIn("out of range", str(context.exception))
-        finally:
-            decoder.close()
-
-    def test_decode_frame_out_of_range_raises_error(self) -> None:
-        """Test decode_frame with out of range frame index raises error."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
-        if not avi_file.exists():
-            self.skipTest(f"Test video file not found: {avi_file}")
-
-        metadata = VideoMetadata.from_path(avi_file)
-        decoder = VideoDecoder(metadata)
-
-        try:
-            with self.assertRaises(ValueError) as context:
-                decoder.decode_frame(metadata.total_frames)
-
-            self.assertIn("out of range", str(context.exception))
-        finally:
-            decoder.close()
-
     def test_context_manager(self) -> None:
-        """Test VideoDecoder as context manager."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
+        avi_file = _sample_video(self.sample_data_dir)
         if not avi_file.exists():
             self.skipTest(f"Test video file not found: {avi_file}")
 
         metadata = VideoMetadata.from_path(avi_file)
-
         with VideoDecoder(metadata) as decoder:
-            frame = decoder.decode_frame(0)
-            self.assertIsNotNone(frame)
+            picture = decoder.seek_to_keyframe(metadata.stream_start_pts)
+            self.assertIsNotNone(picture.frame)
 
         self.assertIsNone(decoder._container)
         self.assertIsNone(decoder._video_stream)
 
     def test_close_releases_resources(self) -> None:
-        """Test close releases resources."""
-        avi_file = self.sample_data_dir / "file_example_AVI_480_750kB.avi"
+        avi_file = _sample_video(self.sample_data_dir)
         if not avi_file.exists():
             self.skipTest(f"Test video file not found: {avi_file}")
 
         metadata = VideoMetadata.from_path(avi_file)
         decoder = VideoDecoder(metadata)
-
         decoder._ensure_open()
         self.assertIsNotNone(decoder._container)
-
         decoder.close()
         self.assertIsNone(decoder._container)
-        self.assertIsNone(decoder._video_stream)
 
     def test_no_video_stream_raises_error(self) -> None:
-        """Test that opening a file with no video stream raises error."""
-        from unittest.mock import MagicMock, patch
+        from unittest.mock import patch
 
         test_file = self.sample_data_dir / "test_no_video.avi"
         test_file.touch()
-
         try:
             metadata = VideoMetadata(
                 file_path=test_file,
@@ -454,10 +137,7 @@ class TestVideoDecoder(unittest.TestCase):
                 total_frames=300,
                 time_base=0.001,
             )
-
             with patch("av.open") as mock_open:
-                import av
-
                 mock_container = MagicMock()
                 mock_streams = MagicMock()
                 mock_streams.video = []
@@ -466,12 +146,156 @@ class TestVideoDecoder(unittest.TestCase):
                 mock_open.return_value = mock_container
 
                 decoder = VideoDecoder(metadata)
-
                 with self.assertRaises(UnsupportedFormatError) as context:
                     decoder._ensure_open()
-
                 self.assertIn("No video stream found", str(context.exception))
                 mock_container.close.assert_called_once()
         finally:
             if test_file.exists():
                 test_file.unlink()
+
+
+class TestVideoDecoderKDS(unittest.TestCase):
+    """Goal-state KDS primitives (seek_to_keyframe / fill_kds / cover_pts_range) on real media."""
+
+    def setUp(self) -> None:
+        self.sample = _sample_video(Path(__file__).parent / "sample_data")
+        if not self.sample.exists():
+            self.skipTest(f"No live sample video: {self.sample}")
+        self.metadata = VideoMetadata.from_path(self.sample)
+
+    def _mid_target(self) -> int:
+        return _pts_for_nominal_index(self.metadata, min(48, max(1, self.metadata.total_frames // 2)))
+
+    def test_seek_to_keyframe_decodes_only_landing_keyframe(self) -> None:
+        target = self._mid_target()
+        with VideoDecoder(self.metadata) as decoder:
+            picture = decoder.seek_to_keyframe(target)
+            self.assertIsInstance(picture.frame, np.ndarray)
+            self.assertEqual(picture.frame.shape[2], 3)
+            self.assertLessEqual(picture.presentation_key, target)
+            # The landing keyframe begins the KDS to be filled next.
+            self.assertTrue(decoder.has_more_kds())
+            self.assertEqual(decoder.next_kds_start_pts(), picture.presentation_key)
+
+    def test_fill_kds_one_returns_one_kds_then_continues_forward(self) -> None:
+        target = self._mid_target()
+        with VideoDecoder(self.metadata) as decoder:
+            first = decoder.fill_kds(1, start_pts=target)
+            self.assertGreaterEqual(len(first), 1)
+            first_keys = [p.presentation_key for p in first]
+            if not decoder.has_more_kds():
+                self.skipTest("Sample has only one KDS from the chosen target")
+            boundary = decoder.next_kds_start_pts()
+            assert boundary is not None
+            self.assertGreater(boundary, max(first_keys))
+
+            second = decoder.fill_kds(1)
+            self.assertEqual(second[0].presentation_key, boundary)
+            self.assertGreater(second[-1].presentation_key, max(first_keys))
+
+    def test_cover_pts_range_covers_interval(self) -> None:
+        start = _pts_for_nominal_index(self.metadata, 0)
+        end = _pts_for_nominal_index(self.metadata, min(40, max(2, self.metadata.total_frames - 1)))
+        with VideoDecoder(self.metadata) as decoder:
+            pictures = decoder.cover_pts_range(start, end)
+            self.assertTrue(pictures)
+            keys = [p.presentation_key for p in pictures]
+            # Either we reached the end of the interval, or the stream ended first.
+            self.assertTrue(max(keys) >= end or not decoder.has_more_kds())
+
+    def test_cover_pts_range_rejects_inverted_interval(self) -> None:
+        with VideoDecoder(self.metadata) as decoder:
+            with self.assertRaises(ValueError):
+                decoder.cover_pts_range(2000, 1000)
+
+
+class TestVideoDecoderKDSBoundaries(unittest.TestCase):
+    """Deterministic KDS-boundary detection using mocked PyAV frames."""
+
+    def setUp(self) -> None:
+        self.sample = _sample_video(Path(__file__).parent / "sample_data")
+        if not self.sample.exists():
+            self.skipTest(f"No live sample video: {self.sample}")
+        self.metadata = VideoMetadata.from_path(self.sample)
+
+    @staticmethod
+    def _frame(pts: int, key_frame: bool) -> MagicMock:
+        frame = MagicMock()
+        frame.pts = pts
+        frame.key_frame = key_frame
+        frame.to_ndarray.return_value = np.full((2, 2, 3), pts % 256, dtype=np.uint8)
+        return frame
+
+    @staticmethod
+    def _stream() -> MagicMock:
+        stream = MagicMock()
+        stream.time_base = 1 / 30  # real float so the decoder can map PTS -> seconds
+        return stream
+
+    def test_fill_kds_splits_on_keyframe_boundaries(self) -> None:
+        frames = [
+            self._frame(0, True),
+            self._frame(1, False),
+            self._frame(2, False),
+            self._frame(3, True),
+            self._frame(4, False),
+            self._frame(5, True),
+        ]
+        mock_container = MagicMock()
+        mock_container.decode.return_value = iter(frames)
+
+        with patch.object(VideoDecoder, "_ensure_open"):
+            decoder = VideoDecoder(self.metadata)
+            decoder._container = mock_container
+            decoder._video_stream = self._stream()
+
+            landing = decoder.seek_to_keyframe(0)
+            self.assertEqual(landing.presentation_key, 0)
+
+            first = decoder.fill_kds(1)
+            self.assertEqual([p.presentation_key for p in first], [0, 1, 2])
+            self.assertEqual(decoder.next_kds_start_pts(), 3)
+
+            second = decoder.fill_kds(1)
+            self.assertEqual([p.presentation_key for p in second], [3, 4])
+            self.assertEqual(decoder.next_kds_start_pts(), 5)
+
+    def test_fill_kds_multiple_kds_in_one_call(self) -> None:
+        frames = [
+            self._frame(0, True),
+            self._frame(1, False),
+            self._frame(2, True),
+            self._frame(3, False),
+            self._frame(4, True),
+        ]
+        mock_container = MagicMock()
+        mock_container.decode.return_value = iter(frames)
+
+        with patch.object(VideoDecoder, "_ensure_open"):
+            decoder = VideoDecoder(self.metadata)
+            decoder._container = mock_container
+            decoder._video_stream = self._stream()
+
+            decoder.seek_to_keyframe(0)
+            pictures = decoder.fill_kds(2)
+            self.assertEqual([p.presentation_key for p in pictures], [0, 1, 2, 3])
+            self.assertEqual(decoder.next_kds_start_pts(), 4)
+
+    def test_fill_kds_requires_positioned_start(self) -> None:
+        from video_comparator.decode.video_decoder import DecodeError
+
+        with patch.object(VideoDecoder, "_ensure_open"):
+            decoder = VideoDecoder(self.metadata)
+            decoder._container = MagicMock()
+            decoder._video_stream = MagicMock()
+            with self.assertRaises(DecodeError):
+                decoder.fill_kds(1)
+
+    def test_fill_kds_rejects_non_positive_n(self) -> None:
+        with patch.object(VideoDecoder, "_ensure_open"):
+            decoder = VideoDecoder(self.metadata)
+            decoder._container = MagicMock()
+            decoder._video_stream = MagicMock()
+            with self.assertRaises(ValueError):
+                decoder.fill_kds(0)

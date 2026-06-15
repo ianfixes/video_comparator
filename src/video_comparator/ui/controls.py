@@ -28,6 +28,8 @@ class TimelineSlider:
         parent: wx.Window,
         timeline_controller: TimelineController,
         on_position_changed: Optional[Callable[[], None]] = None,
+        get_committed_frame_v1: Optional[Callable[[], Optional[int]]] = None,
+        get_committed_frame_v2: Optional[Callable[[], Optional[int]]] = None,
     ) -> None:
         """Initialize timeline slider with parent and timeline controller.
 
@@ -35,10 +37,14 @@ class TimelineSlider:
             parent: Parent wx.Window widget
             timeline_controller: TimelineController for position management
             on_position_changed: Optional callback invoked when user changes position (e.g. to request frames)
+            get_committed_frame_v1: Optional committed frame index for video 1 (pane overlay)
+            get_committed_frame_v2: Optional committed frame index for video 2 (pane overlay)
         """
         self.parent: wx.Window = parent
         self.timeline_controller: TimelineController = timeline_controller
         self._on_position_changed: Optional[Callable[[], None]] = on_position_changed
+        self._get_committed_frame_v1: Optional[Callable[[], Optional[int]]] = get_committed_frame_v1
+        self._get_committed_frame_v2: Optional[Callable[[], Optional[int]]] = get_committed_frame_v2
         self._updating_from_controller: bool = False
 
         self._update_slider_range()
@@ -86,11 +92,18 @@ class TimelineSlider:
         if self._on_position_changed is not None:
             self._on_position_changed()
 
+    def _committed_frame_display(self, getter: Optional[Callable[[], Optional[int]]]) -> str:
+        if getter is not None:
+            index = getter()
+            if index is not None:
+                return str(index)
+        return "?"
+
     def _update_position_display(self) -> None:
-        """Update the position display label with current time and frame info."""
+        """Update the position display label with intent time and committed frame indices."""
         position = self.timeline_controller.current_position
-        frame1 = self.timeline_controller.get_resolved_frame_video1()
-        frame2 = self.timeline_controller.get_resolved_frame_video2()
+        frame1 = self._committed_frame_display(self._get_committed_frame_v1)
+        frame2 = self._committed_frame_display(self._get_committed_frame_v2)
 
         hours = int(position // 3600)
         minutes = int((position % 3600) // 60)
@@ -499,7 +512,15 @@ class ControlPanel:
         self.step_backward_button.Bind(wx.EVT_BUTTON, self._on_step_backward)
 
         self.timeline_slider: TimelineSlider = TimelineSlider(
-            self.panel, timeline_controller, on_position_changed=on_timeline_position_changed
+            self.panel,
+            timeline_controller,
+            on_position_changed=on_timeline_position_changed,
+            get_committed_frame_v1=(
+                (lambda: video_pane1.get_committed_frame_index()) if video_pane1 is not None else None
+            ),
+            get_committed_frame_v2=(
+                (lambda: video_pane2.get_committed_frame_index()) if video_pane2 is not None else None
+            ),
         )
         self.sync_controls: SyncControls = SyncControls(
             self.panel, timeline_controller, on_sync_offset_changed=on_sync_offset_changed

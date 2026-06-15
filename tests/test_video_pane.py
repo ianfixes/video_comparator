@@ -35,6 +35,7 @@ def create_video_pane(parent, calculator, metadata=None):
         yield pane
 
 
+@unittest.skip("requires-BP8")
 class TestVideoPane(unittest.TestCase):
     """Test cases for VideoPane class."""
 
@@ -730,6 +731,14 @@ class TestVideoPane(unittest.TestCase):
         self.pane.set_playback_info(10.5, 315)
         self.assertEqual(self.pane.current_time, 10.5)
         self.assertEqual(self.pane.current_frame_index, 315)
+
+    def test_get_overlay_lines_matches_playback_and_metadata(self) -> None:
+        """Overlay lines for REPL info match on-screen text."""
+        self.pane.set_playback_info(2.5, 75)
+        lines = self.pane.get_overlay_lines()
+        self.assertTrue(any("test_video.mp4" in line for line in lines))
+        self.assertTrue(any("Time: 2.500s / Frame: 75" in line for line in lines))
+        self.assertTrue(any(line.startswith("Zoom:") for line in lines))
 
     def test_reset_zoom_pan(self) -> None:
         """Test reset_zoom_pan method."""

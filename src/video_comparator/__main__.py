@@ -17,6 +17,7 @@ class StartupOptions:
 
     video_paths: list[Path]
     sync_offset_frames: int
+    script_repl: bool
 
 
 def parse_startup_options(argv: list[str]) -> StartupOptions:
@@ -31,9 +32,18 @@ def parse_startup_options(argv: list[str]) -> StartupOptions:
         metavar="FRAMES",
         help="Initial sync offset in frames for video 2",
     )
+    parser.add_argument(
+        "--repl",
+        action="store_true",
+        help="Enable stdin REPL on the GUI thread (step/play/seek/stop commands)",
+    )
     args = parser.parse_args(argv)
     video_paths = [path for path in (args.video1, args.video2) if path is not None]
-    return StartupOptions(video_paths=video_paths, sync_offset_frames=args.offset)
+    return StartupOptions(
+        video_paths=video_paths,
+        sync_offset_frames=args.offset,
+        script_repl=args.repl,
+    )
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -66,6 +76,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         app.initialize()
+        if startup_options.script_repl:
+            app.enable_script_repl()
         return app.run()
     except Exception as e:
         error_handler.handle_error(e)
