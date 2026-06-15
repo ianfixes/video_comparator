@@ -1,753 +1,543 @@
 # TODO: Video Comparator Implementation Plan
 
-This document outlines the implementation plan from lowest-level modules to highest-level modules. Each module should be completed and tested before dependent modules are implemented.
+This checklist tracks **goal-state** work from **[Specification.md](Specification.md)** and **[Architecture.md](Architecture.md)**. Normative behaviour lives in those documents; this file is the **linear build plan** and test checklist.
 
-**UI layout:** See **UI_LAYOUT_DIAGRAM.md** for the canonical window and control-panel layout (hierarchy, sizers, row order).
+**Runtime architecture:** Pipeline layers **L0–L4** (who owns what at runtime) are defined only in [Architecture.md](Architecture.md) (*Pipeline layers (normative)*, *Subsystem index → pipeline layer*). Tags like `(L3)` on bullets below trace to that model — they are **not** build order.
 
-## Phase 1: Foundation (No Dependencies)
-
-### ✅ Common Types (`common/types.py`)
-- [x] Define `LayoutOrientation` enum
-- [x] Define `ScalingMode` enum
-- [x] Define `PlaybackState` enum (STOPPED, PLAYING, PAUSED)
-- [x] Define `FrameRequestStatus` enum (SUCCESS, CANCELLED, DECODE_ERROR, SEEK_ERROR, OUT_OF_RANGE)
-- [x] Define `FrameResult` dataclass (frame_number, frame, status, error) - Note: Located in `cache/frame_result.py` due to numpy dependency
-
-**Unit Tests Required:**
-- [x] Test FrameRequestStatus enum values
-- [x] Test FrameResult initialization with success case
-- [x] Test FrameResult initialization with error cases
-- [x] Test FrameResult with None frame and status
+**Normative sources:** [Specification.md](Specification.md), [Architecture.md](Architecture.md). [README.md](README.md) points here. Operator markdown (MANUAL, UI layout diagrams, TestSuite prose, etc.) is **not** a source of truth for this checklist.
 
 ---
 
-## Phase 2: Data Structures
+## Linear Development Contract
 
-### Settings (`config/settings.py`)
-- [x] Implement Settings class with all fields
-- [x] Add validation for enum values
-- [x] Add serialization/deserialization methods (for persistence)
+1. **Strict sequence:** Work proceeds **BP0 → BP1 → … → BP9** only. Do not start BP *n+1* until every checkbox in BP *n* is `[x]`.
+2. **Checkbox means proven:** `[x]` = implemented in the tree **and** covered by passing tests listed in that BP's **Gate** block — not interim or “close enough”.
+3. **Within a BP:** Items are ordered top-to-bottom; later bullets may assume earlier bullets in the same BP.
+4. **Pre-built shell:** wx UI scaffold (Appendix A) is re-verified inside BP8/BP9 gates, not treated as completed delivery work on its own.
+5. **Test skips:** `@unittest.skip` reasons name the BP gate (e.g. `requires-BP6`); see *Testing strategy* below.
 
-**Unit Tests Required:**
-- [x] Test Settings initialization with defaults
-- [x] Test Settings initialization with custom values
-- [x] Test Settings enum field validation
-- [x] Test Settings serialization to dict/JSON
-- [x] Test Settings deserialization from dict/JSON
+**Confidence guarantee:** If you are implementing the first open item in BP *k*, BP0…BP(*k−1*) are done and their gate tests pass.
 
-### VideoMetadata (`media/video_metadata.py`)
-- [x] Implement VideoMetadata class with all PyAV fields (including sample/display aspect metadata needed for display geometry)
-- [x] Implement `dimensions` property (coded raster dimensions: width, height)
-- [x] Add companion display-geometry property/properties (e.g., `display_dimensions` and/or `display_aspect_ratio`) derived from coded size + SAR/DAR metadata
-- [x] Add validation for metadata values (positive durations, fps, dimensions)
-- [x] Add explicit metadata fields for coded dimensions vs display geometry (e.g., SAR numerator/denominator and/or derived display aspect ratio)
-
-**Unit Tests Required:**
-- [x] Test VideoMetadata initialization with valid data
-- [x] Test `dimensions` property returns correct tuple
-- [x] Test VideoMetadata validation (reject negative/zero values)
-- [x] Test VideoMetadata with edge cases (very large dimensions, high fps)
-
-### KeyBinding (`input/shortcut_manager.py`)
-- [x] Implement KeyBinding class using wxPython key code constants (wx.WXK_*)
-- [x] Add validation for key codes and modifiers (wx.MOD_*)
-
-**Unit Tests Required:**
-- [x] Test KeyBinding initialization with wxPython key codes
-- [x] Test KeyBinding equality comparison
-- [x] Test KeyBinding validation for valid/invalid key codes
+**Position model (normative):** Master **T** and sync **Δ** in integer nanosecond ticks; per-stream pictures keyed by PTS ticks; KDS decode in **L3** (`seek_to_keyframe`, `fill_kds`, `cover_pts_range`); cache APIs (`request_committed`, `request_preview`, `prefetch_ranges`, `cancel_prefetch`); delivery package with lattice `prev`/`next` PTS; **paired paint** on seek-class events; **per-pane paint** on play and frame step.
 
 ---
 
-## Phase 3: Utility Classes
+## Progress summary
 
-### MetadataExtractor (`media/video_metadata.py`)
-- [x] Implement PyAV container opening
-- [x] Implement video stream detection
-- [x] Implement metadata extraction (duration, fps, dimensions, pixel format, total frames, time_base, sample/display aspect metadata)
-- [x] Implement error handling for unsupported formats
-- [x] Add support for multiple video streams (select first video stream)
-- [x] Define per-class exceptions for metadata errors (e.g., `MetadataExtractionError`, `UnsupportedFormatError`, `NoVideoStreamError`)
+| BP | Focus | Runtime (Arch) | Gate tests | Status |
+|----|-------|----------------|------------|--------|
+| **BP0** | Legacy purge | — | No legacy APIs in `src/` | **Complete** |
+| **BP1** | Foundation core | Foundation | `test_video_metadata.py`, `test_media_loader.py`, Phase 1–3 tests | **Complete** |
+| **BP2** | KDS decoder | L3 § Decode | `test_video_decoder.py` (all classes) | **Complete** |
+| **BP3** | Cache request service | L3 § Cache | `test_frame_cache.py`, `test_frame_result.py`, FFmpeg PNG gen | **Partial** |
+| **BP4** | Prefill + `PtsRange` | L3 § Prefill | `test_prefill_strategy.py`, `test_presentation_ticks.py`, cache prefetch | **Partial** |
+| **BP5** | Comparison clock + scheduling | L0 + L1 | `test_timeline_ticks.py`, `test_timeline_controller.py` | **Partial** |
+| **BP6** | Delivery orchestration | L2 | `test_playback_controller.py` | **Not started** |
+| **BP7** | Lattice-led frame step | L0+L1+L2+L3 | Step unit tests; MT-00, MT-01, MT-04, MT-05 | **Not started** |
+| **BP8** | Presentation wiring | L4 | `test_ui_controls.py`, `test_video_pane.py`, `test_application.py` | **Not started** |
+| **BP9** | REPL + end-to-end acceptance | L4 REPL | `test_script_repl.py`, `test_manual_suite_integration.py`, MT-PERF | **Not started** |
 
-**Unit Tests Required:**
-- [x] Test metadata extraction from known test video file (from `tests/sample_data/`)
-- [x] Test extraction of all required fields (duration, fps, width, height, pixel_format, total_frames, time_base)
-- [x] Test error handling for missing file
-- [x] Test error handling for unsupported format
-- [x] Test error handling for file with no video stream
-- [x] Test with videos of different formats (MP4, MKV, AVI)
-- [x] Test with videos of different codecs (H.264, H.265, ProRes)
+**Docs (normative):** [x] Specification.md and Architecture.md aligned (pipeline L0–L4, KDS in L3, subsystem index).
 
-**Note:** Test video files are available in `tests/sample_data/` directory. Use `file_example_AVI_*.avi` files for testing.
+**Verification (goal-state):** Unlike-fps fixtures assert **paired paint only on seek-class events**; **per-pane** `presentation_key` cadence on play/step; `prev`/`next` on every delivery package; pane overlay from package only (not CFR-at-**T**); two decoders/two caches even for the same file path.
 
-### ScalingCalculator (`render/scaling_calculator.py`)
-- [x] Implement `calculate_scale` method for independent mode
-- [x] Implement `calculate_scale` method for match_larger mode
-- [x] Implement aspect ratio preservation logic
-- [x] Add coordinate transformation helpers (video space ↔ display space)
-
-**Unit Tests Required:**
-- [x] Test independent scaling mode with various video/display size combinations
-- [x] Test match_larger scaling mode with reference size
-- [x] Test aspect ratio preservation in both modes
-- [x] Test edge cases (very small/large videos, square videos, extreme aspect ratios)
-- [x] Test coordinate transformations (video to display, display to video)
-- [x] Test scaling with identical video and display sizes
-
-### ErrorDialog (`errors/error_dialog.py`)
-- [x] Implement wx.MessageDialog wrapper
-- [x] Implement dialog display/show method
-- [x] Implement dialog result handling
-
-**Unit Tests Required:**
-- [x] Test ErrorDialog initialization
-- [x] Test ErrorDialog display (mock wx.MessageDialog)
-- [x] Test dialog result handling
-
-### ErrorHandler (`errors/error_handler.py`)
-- [x] Implement error message formatting
-- [x] Integrate with ErrorDialog for GUI display (warning level, configurable to info)
-- [x] Implement console logging (info level, configurable to debug)
-- [x] Implement GUI log viewer (scrollable, warning level, configurable to info)
-
-**Unit Tests Required:**
-- [x] Test error message formatting for different error types
-- [x] Test ErrorHandler integration with ErrorDialog
-- [x] Test console logging at info level
-- [x] Test console logging at debug level
-- [x] Test GUI log viewer at warning level
-- [x] Test GUI log viewer at info level
-- [x] Test error handling with and without parent window
+**Next open work:** Finish **BP3**, then **BP4**, then **BP5** — strictly in order.
 
 ---
 
-## Phase 4: Core Logic (Low-Level Dependencies)
+## BP0 — Legacy purge
 
-### PrefillStrategy (`cache/prefill_strategy.py`)
-- [x] Implement PrefillStrategy ABC with abstract methods
-- [x] Implement `generate_protected_frames() -> Generator[int, None, None]` generator method
-- [x] Implement `_generate_protected_frames()` abstract method for subclasses
-- [x] Implement `cacheable_frame_count` property to track consumed frames
-- [x] Implement `protected_frames() -> Dict[int, None]` method to reconstruct protected set
-- [x] Implement `is_protected_frame(frame_num: int, protected_set: Dict[int, None]) -> bool` method
-- [x] Implement `FramesNotGeneratedError` exception for error handling
-- [x] Implement TrivialPrefillStrategy with iterator-based initialization (temporary implementation)
+**Prerequisite:** — (entry point).
 
-**Design Notes:**
-- `TrivialPrefillStrategy` is a temporary implementation for testing. The final strategy implementation is TBD and may add additional methods to accept data relevant to the caching strategy (e.g., current position, playback direction, video metadata).
-- `generate_protected_frames()` is expected to be called every time the position changes to regenerate the protected frame set.
+**Status:** Complete. Retained as checklist record.
 
-**Unit Tests Required:**
-- [x] Test TrivialPrefillStrategy generates frames in order
-- [x] Test `generate_protected_frames` yields all frames
-- [x] Test `cacheable_frame_count` tracks consumed frames
-- [x] Test `protected_frames` returns consumed frames set
-- [x] Test `protected_frames` raises error if not generated
-- [x] Test `protected_frames` respects cache capacity limit
-- [x] Test `is_protected_frame` returns True for frames in protected set
-- [x] Test `is_protected_frame` returns False for frames not in protected set
+### Implementation
 
-### FrameCache (`cache/frame_cache.py`)
-- [x] Implement frame storage (Dict[int, np.ndarray])
-- [x] Implement cache hit/miss logic
-- [ ] Implement eviction policy so strategy-preferred frames take precedence and LRU is used only for surplus/tie-breaking.
-- [ ] Use O(1)-style recency bookkeeping for LRU operations in hot paths (no list remove/scan for common access/update operations).
-- [ ] Use incremental running memory accounting rather than full-cache memory summations on insert/evict path.
-- [ ] Implement non-redundant frame-copy operations on hot cache/decode path while preserving frame-safety guarantees.
-- [x] Implement protected frame mechanism (frames from PrefillStrategy are not evicted)
-- [x] Implement memory bounds checking and eviction
-- [x] Implement frame retrieval by frame index
-- [x] Implement cache invalidation
-- [x] Implement `request_prefill_frame()` method (replaces old `set_prefill_strategy()`)
-- [x] Implement generator consumption logic in `_ensure_protected_frames()`
-  - [x] Consume frames from strategy generator until cache capacity reached
-  - [x] Calculate capacity based on frame size estimates
-  - [x] Store consumed frames as protected set
-- [x] Add query methods for prefill logic (e.g., `get_missing_frames()`)
-- [x] Refactor to autonomous prefetching entity:
-  - [x] Implement `request_prefill_frame(strategy, callback, decoder)` interface
-  - [x] Implement request cancellation mechanism (cancel all pending requests on new request)
-  - [x] Implement immediate first frame fetch and callback invocation with `FrameResult`
-  - [x] Implement background prefetch thread
-  - [x] Implement prefetch queue management with cancellation support
-  - [x] Implement strategy update and stale request cancellation
-  - [x] Make cache operations thread-safe
-  - [x] Handle race conditions: cancel pending requests when new request arrives
-- [x] Implement synchronization mechanism:
-  - [x] Add `signal_sync_complete()` method stub to FrameCache
-  - [x] Modify background prefetch worker to wait for sync signal before processing queued frames
-  - [x] Ensure worker can be cancelled even while waiting for sync signal
-  - [x] Queue remaining frames after first frame but pause worker until sync signal
-- [x] Add per-decoder locking so VideoDecoder is only used from one thread at a time when FrameCache calls decode (PyAV/FFmpeg not thread-safe; see Architecture.md § Decode Engine and § Frame Cache).
-- [ ] Enforce strict task priority: UI-requested frame is always first in decode scheduling order.
-- [ ] Implement cooperative reprioritization at decode-operation boundaries (no forced mid-operation thread interruption).
-- [ ] Ensure strategy-preferred frame residency takes precedence over pure LRU eviction.
-- [ ] Ensure lower-priority in-flight work cannot schedule follow-on work ahead of newly arrived higher-priority strategy work.
-- [ ] Establish single cache insertion authority in FrameCache (eliminate duplicate insertion paths across decoder and cache layers).
+- [x] Remove legacy L3 decoder/cache APIs (`decode_at_presentation_time`, `request_prefill_frame`, prefetch-worker thread, etc.)
+- [x] Remove legacy L1/L2 scheduling and delivery (`protected_presentation_pts_targets`, `TrivialPrefillStrategy`, `request_frames_at_current_position`, CFR display shims)
+- [x] Stub broken UI entry points (`TODO(build-l2)` / `TODO(build-l4)`) — no legacy fallbacks
+- [x] Delete or skip tests exercising removed APIs
+- [x] Delete stale **Issues.md** (pre-KDS symptom list)
+- [x] Legacy APIs listed in original Retire section removed from source
+- [x] Legacy unit tests deleted or skipped
+- [x] `abort_prefetch` → `cancel_prefetch` rename
 
-**Design Notes:**
-- FrameCache operates as an autonomous entity with its own background prefetch thread
-- External interface: `request_prefill_frame(strategy: PrefillStrategy, frame_callback: Callable[[FrameResult], None], decoder: VideoDecoder)`
-- Behavior:
-  1. Receives PrefillStrategy + callback + decoder from PlaybackController
-  2. **Cancels all pending requests** when new request arrives (prevents race conditions)
-  3. Generates first frame number from strategy and acquires it (cache hit or miss via VideoDecoder)
-  4. Signals callback immediately with `FrameResult` object for first frame
-  5. Queues remaining frames for background prefetch but worker waits for sync signal
-  6. Background worker processes queued frames only after `signal_sync_complete()` is called
-- **Synchronization**: Background prefetch worker pauses after first frame callback and waits for `signal_sync_complete()` from PlaybackController before processing queued frames. This ensures both videos are synchronized before additional prefetching occurs.
-- Consumed frames become the protected set that cannot be evicted
-- Capacity is calculated based on available memory and frame size estimates
-- FrameCache manages its own prefetch thread lifecycle and queue
-- When strategy is updated, FrameCache cancels stale prefetch requests and starts new prefetch cycle
-- Callbacks receive `FrameResult` objects that convey frame data or failure reasons (SUCCESS, CANCELLED, DECODE_ERROR, SEEK_ERROR, OUT_OF_RANGE)
-- Cache is the scheduler/retention authority; decoder is the decode execution engine.
-- Any frame decoded while satisfying a cache request must be surfaced back to cache for retention decisions.
-- Implementation detail (callback vs return values) is flexible as long as all decoded work is surfaced to cache.
+### Gate
 
-**Unit Tests Required:**
-- [x] Test cache hit when frame exists
-- [x] Test cache miss when frame doesn't exist
-- [ ] Test cache eviction when max_memory_mb exceeded with strategy-first residency and LRU tie-breaking for non-strategy/surplus frames.
-- [x] Test protected frames are not evicted even when cache is full
-- [x] Test cache invalidation clears all frames
-- [x] Test cache with various frame sizes
-- [x] Test query methods return correct missing frames
-- [x] Test generator consumption stops at capacity
-- [x] Test callback invocation with first frame (immediate) using FrameResult
-- [x] Test background prefetching of remaining frames with FrameResult objects
-- [x] Test strategy update cancels stale prefetch requests
-- [x] Test race condition handling: new request cancels pending requests
-- [x] Test FrameResult with CANCELLED status for cancelled requests
-- [x] Test FrameResult with error statuses (DECODE_ERROR, SEEK_ERROR, OUT_OF_RANGE)
-- [x] Test thread safety of cache operations
-- [x] Test prefetch queue management with cancellation
-- [x] Test prefetch thread lifecycle (start/stop/cleanup)
-- [x] Test synchronization: background worker waits for sync signal before processing queued frames
-- [x] Test synchronization: worker can be cancelled while waiting for sync signal
-- [x] Test `signal_sync_complete()` allows worker to proceed with queued frames
-- [x] Test `signal_sync_complete()` has no effect if called after cancellation
-
-### VideoDecoder (`decode/video_decoder.py`)
-- [x] Implement PyAV container opening from file path
-- [x] Implement video stream selection
-- [x] Implement frame-accurate seek by frame index
-- [x] Implement frame-accurate seek by timestamp
-- [x] Implement frame decoding to NumPy array
-- [x] Implement frame format conversion (PyAV → NumPy → wx.Bitmap compatible)
-- [x] Implement error handling for decode failures
-- [ ] Implement decoder/cache integration contract: decoder surfaces all decoded frames from each decode operation; FrameCache decides retention/eviction.
-- [x] Define per-class exceptions for decode errors (e.g., `DecodeError`, `SeekError`, `UnsupportedFormatError`)
-- [x] Implement frame-accurate decode: after keyframe-based seek, decode forward to the requested frame index (see Architecture.md § Decode Engine — Frame-accurate decode). Uses stream `time_base` / `start_time`, a first-frame PTS base for 0-based indexing, and sequential counting after seek when PTS order is non-monotonic. For the last frame index (`total_frames - 1`), if the decode iterator ends before an exact match, returns the last decodable frame (best-effort).
-
-**Note:** Hardware acceleration is not implemented to keep dependencies simple.
-
-**Unit Tests Required:**
-- [x] Test container opening with valid video file
-- [x] Test container opening with invalid file (error handling)
-- [x] Test video stream detection and selection
-- [x] Test frame-accurate seek by frame index (verify exact frame returned)
-- [x] Test frame-accurate seek by timestamp (verify correct frame for timestamp)
-- [x] Test frame decoding returns NumPy array with correct shape
-- [x] Test frame decoding returns correct pixel format
-- [x] Test seek to first frame
-- [x] Test seek to last frame
-- [x] Test seek to middle frame
-- [x] Test seek with videos of different framerates
-- [x] Test decode error handling (corrupted frame, unsupported codec)
-- [x] Test decoder/cache integration contract: decode operations surface target plus intermediate decoded frames to FrameCache for retention decisions.
-- [x] Test that decoding two successive frames (e.g. frame N and N+1) from a test video yields different images (ensures frame-accurate decode, not keyframe-only)
-- [x] Expose decode operation results so FrameCache can receive all decoded frames from a request (target + intermediates), using API shape that best matches PyAV container behavior.
-- [x] Keep decoder free of cache prioritization/retention policy decisions.
-- [x] Add decoder locality optimization policy: choose decode-forward from current cursor for nearby targets and seek+decode-forward for distant targets, prioritizing UI request latency.
-
-**Performance Acceptance Criteria (Cache/Decoder Priority):**
-- [ ] For each UI frame request, the requested frame is delivered before any lower-priority prefetch frame from the same request cycle.
-- [ ] New high-priority requests supersede older lower-priority queued work at the next decode boundary.
-- [x] Decoder work contributes decoded frames back to FrameCache for retention decisions.
-- [ ] Throughput optimization does not override the primary objective: minimize UI request-to-frame latency.
-- [x] Verify single-writer cache contract with tests (decoder does not write cache directly; FrameCache performs authoritative insertion exactly once per accepted decoded frame).
-- [x] Add targeted performance tests for cache hot paths to guard against O(n) regression in recency updates and insertion/eviction accounting.
-
-### TimelineController (`sync/timeline_controller.py`)
-- [x] Implement current position tracking (in seconds)
-- [x] Implement sync offset tracking (in frames, can be negative)
-- [x] Implement frame-to-time conversion for video 1
-- [x] Implement frame-to-time conversion for video 2 (with offset)
-- [x] Implement time-to-frame conversion for video 1
-- [x] Implement time-to-frame conversion for video 2 (with offset)
-- [x] Implement position setting (seek)
-- [x] Implement sync offset adjustment (set, increment, decrement)
-- [ ] Implement resolved frame/time calculation for both videos (ensure video2 resolved time reflects sync offset semantics and does not cancel offset via round-trip conversion)
-- [x] Handle differing framerates between videos
-- [x] Define per-class exceptions for timeline errors (e.g., `InvalidPositionError`, `OutOfRangeError`)
-
-**Unit Tests Required:**
-- [x] Test initial position is 0.0
-- [x] Test initial sync offset is 0
-- [x] Test frame-to-time conversion for video 1 (various framerates)
-- [x] Test frame-to-time conversion for video 2 with positive offset
-- [x] Test frame-to-time conversion for video 2 with negative offset
-- [x] Test time-to-frame conversion for video 1
-- [x] Test time-to-frame conversion for video 2 with offset
-- [x] Test position setting updates current position
-- [x] Test sync offset setting
-- [x] Test sync offset increment (+1 frame)
-- [x] Test sync offset decrement (-1 frame)
-- [x] Test resolved frame calculation for video 1
-- [x] Test resolved frame calculation for video 2 (with offset)
-- [ ] Test resolved time calculation for both videos, including non-zero offsets where resolved times are expected to differ between panes
-- [x] Test with videos of different framerates (e.g., 24fps vs 30fps)
-- [x] Test edge cases (position at start, position at end, large offsets)
+- **Legacy grep:** no `decode_at_presentation_time` / `request_prefill_frame` in `src/`
+- **Command:** `./validate.sh`
 
 ---
 
-## Phase 5: Controllers
+## BP1 — Foundation core
 
-### PlaybackController (`playback/playback_controller.py`)
-- [x] Use PlaybackState enum from `common/types.py`
-- [x] Implement state machine (STOPPED → PLAYING → PAUSED → STOPPED)
-- [x] Implement play() method
-- [x] Implement pause() method
-- [x] Implement stop() method
-- [x] Implement frame_step_forward() method
-- [x] Implement frame_step_backward() method
-- [x] Implement tick/update loop for playback
-- [x] Implement frame request delegation via FrameCache (no direct decoder calls)
-- [x] Implement lockstep synchronization (both videos advance together)
-- [x] Integrate with TimelineController for position math
-- [x] Integrate with FrameCaches (decoders accessed via FrameCache)
-- [x] Create and update PrefillStrategy instances for each video's FrameCache
-  - [x] Query TimelineController for resolved frame numbers for both videos
-  - [x] Create separate PrefillStrategy instances per video (accounting for different framerates/offsets)
-  - [x] Submit strategies to FrameCache via `request_prefill_frame(strategy, callback, decoder)` every time position changes
-  - [x] Provide frame callbacks that receive `FrameResult` objects from FrameCache
-  - [x] Handle FrameResult statuses appropriately (SUCCESS, CANCELLED, errors)
-  - [x] Update strategies when position changes or playback state changes
-- [x] Implement frame callback handling to coordinate frame display
-- [x] Implement synchronization mechanism to ensure both frame caches deliver first frames before display
-- [x] Implement `signal_sync_complete()` call to both FrameCaches after both first frames arrive
-- [x] Ensure sync signal is sent even if one video has error (error frame passed to callback)
-- [x] Integrate with ErrorHandler for error reporting
-- [x] Define per-class exceptions for playback errors (e.g., `PlaybackStateError`, `SynchronizationError`)
+**Prerequisite:** BP0 gate passed.
 
-### Reverse playback (Specification §5)
-- [x] Track **playback direction** (forward vs reverse) while `PLAYING`; `tick(delta)` advances timeline toward **max** or **min** using existing speed semantics; at timeline **start** in reverse, clamp/stop in line with how forward playback stops at **end**.
-- [x] Entry points: e.g. `play_forward()` / `play_reverse()` or `play(direction=…)`; pressing the opposite play control while already `PLAYING` switches direction **without** jumping timeline position (Specification §5).
-- [x] PrefillStrategy / FrameCache: verify frame fetch remains correct when timeline moves backward (prefetch may remain forward-biased initially — document limitations if any).
+**Runtime:** Foundation (Arch §2 Media Loading & Metadata; shared types).
 
-**Unit Tests Required:**
-- [x] Test initial state is STOPPED
-- [x] Test state transition STOPPED → PLAYING
-- [x] Test state transition PLAYING → PAUSED
-- [x] Test state transition PAUSED → PLAYING
-- [x] Test state transition PLAYING → STOPPED
-- [x] Test state transition PAUSED → STOPPED
-- [x] Test frame_step_forward when paused
-- [x] Test frame_step_forward when playing
-- [x] Test frame_step_backward when paused
-- [x] Test frame_step_backward when playing
-- [x] Test frame_step_forward requests correct frames via FrameCache (with offset)
-- [x] Test frame_step_backward requests correct frames via FrameCache (with offset)
-- [x] Test play() maintains lockstep between videos
-- [x] Test tick loop advances both videos in sync
-- [x] Test playback respects sync offsets
-- [x] Test playback with FrameCache integration
-- [x] Test playback speed adjustment
-- [x] Test edge cases (step at start of video, step at end of video)
-- [x] Test PrefillStrategy creation for each video
-- [x] Test `generate_protected_frames()` is called on position changes
-- [x] Test PrefillStrategy updates when playback state changes
-- [x] Test PrefillStrategy handles different framerates correctly
-- [x] Test synchronization: both frame caches deliver first frames before user callback
-- [x] Test synchronization: `signal_sync_complete()` called on both caches after both first frames arrive
-- [x] Test synchronization: sync signal sent even when one video has error
-- [x] Test CANCELLED FrameResult status handling (discarded)
-- [x] Test error FrameResult status handling (ErrorHandler integration)
-- [x] Test user callback receives FrameResult objects for both videos
-- [ ] Ensure callback overlay metadata (time/frame) is derived from delivered frame results for that callback cycle, not from potentially advanced timeline state
-- [x] Test pause -> frame-step (+/-) -> play continuity: playback resumes from stepped timestamp without discontinuous jump
-- [x] Test reverse `tick()` decreases timeline position while preserving dual-video sync semantics
-- [x] Test reverse playback boundary at timeline start (clamp/stop behaviour)
-- [x] Test switching reverse ↔ forward during `PLAYING` does not discontinuously jump timeline position
+### Implementation
+
+**Common types** (`common/types.py`, `cache/frame_result.py`):
+
+- [x] `LayoutOrientation`, `ScalingMode`, `PlaybackState`, `FrameRequestStatus` enums
+- [x] `FrameResult` dataclass (base fields)
+- [x] Unit tests: enum values, `FrameResult` init cases
+
+**Settings** (`config/settings.py`):
+
+- [x] All fields, validation, serialization — unit tests
+
+**VideoMetadata** (`media/video_metadata.py`):
+
+- [x] PyAV fields, SAR/DAR, `dimensions`, `display_dimensions`, validation — unit tests
+
+**Utilities:**
+
+- [x] Metadata extraction (`VideoMetadata.from_path`): PyAV open, first video stream, errors — unit tests
+- [x] **ScalingCalculator:** independent/match_larger, aspect ratio, coordinate transforms — unit tests
+- [x] **ErrorDialog / ErrorHandler:** wx dialog wrapper, formatting, logging — unit tests
+- [x] **Test fixtures:** `tests/sample_data/file_example_*` normative; `demo1_*` dev-only
+
+**Media loading** (`media/media_loader.py`):
+
+- [x] File dialog, validation, `VideoMetadata.from_path`, ErrorHandler, returns `VideoMetadata` — unit tests
+
+**Error taxonomy (Foundation / load)** — Spec §12:
+
+- [x] **Media loading:** `MetadataExtractionError`, `UnsupportedFormatError`, `NoVideoStreamError`
+
+### Gate
+
+- **Tests:** `tests/test_frame_result.py`, `tests/test_video_metadata.py`, `tests/test_media_loader.py`, `tests/test_scaling_calculator.py`, `tests/test_settings.py`, `tests/test_settings_manager.py`, `tests/test_error_handler.py`, `tests/test_error_dialog.py`
+- **Skip unlock:** tests tagged `requires-BP1` become active
+- **Command:** `./validate.sh`
 
 ---
 
-## Phase 6: Media Loading
+## BP2 — VideoDecoder KDS `(L3)`
 
-### MediaLoader (`media/media_loader.py`)
-- [x] Implement file selection dialog (wx.FileDialog)
-- [x] Implement file validation (existence, accessibility, readable)
-- [x] Implement file format validation (basic extension check)
-- [x] Integrate with MetadataExtractor for probing
-- [x] Integrate with ErrorHandler for user-facing errors
-- [x] Return VideoMetadata on successful load
+**Prerequisite:** BP1 gate passed.
 
-**Unit Tests Required:**
-- [x] Test file selection dialog (mock wx.FileDialog)
-- [x] Test file validation with existing file
-- [x] Test file validation with missing file (error handling)
-- [x] Test file validation with unreadable file (error handling)
-- [x] Test metadata extraction integration
-- [x] Test error handling for unsupported formats
-- [x] Test error handling for files with no video stream
-- [x] Test successful load returns VideoMetadata
+**Runtime:** L3 § Decode Engine — Arch *Keyframe-delimited sequence (KDS) decode model*.
 
----
+### Implementation
 
-## Phase 7: Rendering
+- [x] `seek_to_keyframe(target_pts_ticks)` — demuxer seek; decode **only** landing keyframe; demuxer at KDS start
+- [x] `fill_kds(n, start_pts=None)` — decode `n` full KDS forward; **`n`** chosen by `FrameCache` (typically `n=1`, optional `n>1`)
+- [x] `cover_pts_range(start_pts, end_pts)` — bounded inclusive PTS interval → minimal seek/fill plan
+- [x] Selection rule: last picture with PTS ≤ target
+- [x] **Single PTS ruler per stream:** decoder uses same `stream_start_pts` / tick domain as L1 scheduling (Arch *PTS rulers*)
+- [x] Tests: keyframe-only seek inserts one picture; `fill_kds(1)` fills one KDS; range spans multiple KDS across keyframe boundaries
+- [x] Tests: decoder infrastructure (`TestVideoDecoder` — container open/close, context manager, stream selection) on live samples
 
-### VideoPane (`render/video_pane.py`)
-- [x] Implement wx.Panel subclass
-- [x] Implement OnPaint event handler
-- [x] Implement frame rendering using wx.PaintDC
-- [x] Implement zoom transform application, scale about the **center** of the displayed video region in the pane by default
-- [x] Implement pan transform application
-- [x] Implement scaling mode support (independent vs match_larger)
-- [x] Implement matched bounding box calculation
-- [x] Implement overlay rendering (filename, dimensions, time/frame, zoom level)
-- [x] Extend filename overlay line to include file size in friendly units (B, kB, MB, GB)
-- [x] Extend dimensions overlay line to include FPS
-- [x] Handle click on "no video loaded" overlay to open file chooser for that video pane
-- [x] Implement mouse event handlers:
-  - [x] Mouse drag (click-and-drag) for panning the zoomed region
-  - [x] Mouse wheel scroll for zooming in/out - scale about the **point under the cursor** (adjust pan so that pixel stays fixed in video space while zoom changes).
-  - [x] Shift-drag rectangle selection for zooming to a specific region
-- [x] Implement zoom state persistence across seeks/steps
-- [x] When a new video is loaded into this pane (replacement or first load via Application `_apply_loaded_video`, including menu / empty-pane click / drag-drop / CLI path), reset **this pane's** zoom factor and pan to defaults (1× and centered/default pan). When zoom is **synchronized** across panes, loading into either pane shall reset **both** panes so factors stay matched (Specification §7).
-- [x] Integrate with ScalingCalculator
-- [x] Integrate with VideoMetadata for overlay info
-- [x] Define per-class exceptions for rendering errors (e.g., `RenderingError`)
+**Error taxonomy** — Spec §12:
 
-**Unit Tests Required:**
-- [x] Test VideoPane initialization (mock wx.Panel)
-- [x] Test frame rendering with valid frame (mock wx.PaintDC)
-- [x] Test frame rendering with None frame (empty state)
-- [x] Test zoom transform application (various zoom levels)
-- [x] Test pan transform application (various pan positions)
-- [x] Test independent scaling mode rendering
-- [x] Test match_larger scaling mode rendering
-- [x] Test matched bounding box calculation
-- [x] Test overlay text rendering (mock wx.PaintDC)
-- [x] Test overlay filename line includes friendly file size when metadata has file path/size
-- [x] Test overlay dimensions line includes FPS value
-- [x] Test mouse drag pan interaction (mock mouse events)
-- [x] Test mouse wheel zoom in/out (mock wheel events)
-- [x] Test Shift-drag rectangle selection and zoom to region (mock mouse events)
-- [x] Test zoom state persistence after seek
-- [x] Test zoom state persistence after frame step
-- [x] Test coordinate transformations (screen to video space)
-- [x] Test edge cases (very large zoom, extreme pan positions)
-- [x] Test zoom anchor: button zoom leaves **center** of video region stable; wheel zoom leaves **cursor** point stable (logic tests on pan/zoom math)
-- [x] Test zoom/pan reset when pane receives a loaded video (mock load path / `set_metadata` / explicit reset hook as implemented)
-- [x] Test synchronized-zoom mode: loading into either pane resets zoom/pan on **both** panes
-- [x] Implement **pan-only** reset API on `VideoPane` (clear `pan_x` / `pan_y` to default centered alignment, leave `zoom_level` unchanged; refresh / notify similarly to zoom change hooks so controls update)
-- [x] Unit tests: pan-only reset leaves zoom unchanged; default pan predicate matches renderer convention used by enable/disable logic
+- [x] **Decode engine:** `DecodeError`, `SeekError`, `UnsupportedFormatError` in `video_decoder.py`
 
-**Note:** wxPython components should be mocked in unit tests. Use context manager-based mocking (e.g., `unittest.mock.patch`) rather than decorators.
+### Gate
+
+- **Tests:** `tests/test_video_decoder.py` (all classes)
+- **Skip unlock:** tests tagged `requires-BP2` become active
+- **Command:** `./validate.sh`
 
 ---
 
-## Phase 8: UI Components
+## BP3 — FrameCache PTS request service `(L3)`
 
-### LayoutManager (`ui/layout_manager.py`)
-- [x] Implement orientation toggle (horizontal ↔ vertical)
-- [x] Implement scaling mode toggle (independent ↔ match_larger)
-- [x] Implement pane sizing calculation for horizontal layout
-- [x] Implement pane sizing calculation for vertical layout
-- [x] Implement matched bounding box calculation
-- [x] Integrate with VideoPane widgets for layout updates
+**Prerequisite:** BP2 gate passed.
 
-**Unit Tests Required:**
-- [x] Test initial orientation (horizontal)
-- [x] Test initial scaling mode (independent)
-- [x] Test orientation toggle horizontal → vertical
-- [x] Test orientation toggle vertical → horizontal
-- [x] Test scaling mode toggle independent → match_larger
-- [x] Test scaling mode toggle match_larger → independent
-- [x] Test pane sizing for horizontal layout
-- [x] Test pane sizing for vertical layout
-- [x] Test matched bounding box calculation
-- [x] Test layout updates propagate to VideoPanes
+**Runtime:** L3 § Frame Cache — Arch *FrameCache is a PTS request service*.
 
-### TimelineSlider (`ui/controls.py`)
-- [x] Implement wx.Slider widget wrapper
-- [x] Implement slider value change handler
-- [x] Implement timeline range calculation (0 to max duration)
-- [x] Integrate with TimelineController for position updates
-- [x] Implement position display (current time/frame)
+### Implementation
 
-**Unit Tests Required:**
-- [x] Test TimelineSlider initialization
-- [x] Test slider range calculation from video metadata
-- [x] Test slider value change triggers TimelineController seek
-- [x] Test position display updates correctly
-- [x] Test slider with videos of different durations
+- [x] **`cancel_prefetch()`** — stops background fill without clearing cache; used on step and Stop
+- [x] **Cache retention policy** documented: navigation retains pictures; `invalidate()` only on media lifecycle (load/replace, Close Videos)
+- [x] **`prepare_for_decoder_close()`** before decoder teardown on load/replace and Close Videos
+- [x] **Decoder thread safety:** all `VideoDecoder` entry points serialized via `_decoder_lock` in `FrameCache`
+- [x] **`get(presentation_key) -> Optional[np.ndarray]`** — synchronous diagnostics lookup
+- [x] **`request_committed(target_pts_ticks) -> FrameResult`** — fill via KDS when needed; return picture with PTS ≤ target
+- [x] **`request_preview(target_pts_ticks) -> FrameResult`** — keyframes-only per call (no `fill_kds`)
+- [x] **`prefetch_ranges(strategy, decoder)`** — background fill via `cover_pts_range` / `fill_kds`
+- [x] **`start_background_prefetch(strategy, decoder)`** — threaded wrapper; skips when a burst is in flight
+- [ ] **`request_*` preempts** background range fill at decode boundaries (Arch *Cache bounds fill*)
+- [x] Every success sets `prev_presentation_pts` / `next_presentation_pts` from cache lattice on delivery package
+- [x] **`presentation_ordinal`** assigned on insert; included on every delivery package
+- [ ] **Backward navigation:** cache-only read when `prev_presentation_pts` populated; on miss, `seek_to_keyframe` + `fill_kds` over backward prefill range, then committed read (Arch *Backward navigation*; no reverse demux)
+- [ ] **Eviction:** protect keys in active ranges + playhead KDS; capacity floor ≥ **1.5×** (target **2×**) largest GOP picture count; LRU for surplus
+- [x] **Two decoders, two caches:** separate `VideoDecoder` + `FrameCache` per pane even when both open the same file path (Spec § independent decode)
+- [x] **Integration:** `test_reference_frames_ffmpeg.py` — KDS presentation walk vs `ffmpeg` PNG export (`test_generating_first_n_presentation_frames_for_manual_inspection`); pixel-compare test remains skipped (known YUV→RGB brightness delta)
+- [ ] **FrameCache errors:** `InvalidPresentationKeyError` / capacity-policy errors → `ErrorHandler` (Spec §12)
 
-### SyncControls (`ui/controls.py`)
-- [x] Implement sync offset slider widget
-- [x] Implement +1 frame button
-- [x] Implement -1 frame button
-- [x] Implement offset display
-- [x] Integrate with TimelineController for offset updates
-- [x] **Sync offset → display refresh:** When the user changes sync offset (slider or ±1 buttons), request and show updated frames **immediately** while playback is **paused** or **stopped**. While playback is **playing**, do **not** issue a separate immediate refresh from the control handler; let the next tick / playback-driven frame request apply the new offset (avoid racing the playback timer).
+**FrameResult delivery package:**
 
-**Unit Tests Required:**
-- [x] Test SyncControls initialization
-- [x] Test offset slider updates TimelineController
-- [x] Test +1 button increments offset
-- [x] Test -1 button decrements offset
-- [x] Test offset display shows current offset
-- [x] Test offset range limits (if any)
-- [x] Test (or integration test): offset change triggers frame refresh when not playing; defers to playback when playing (mock `PlaybackState`)
-- [x] Test `on_sync_offset_changed` invoked from slider / ±1 handlers
+- [x] Base `FrameResult` with `presentation_key`, `resolved_presentation_time_seconds`, status, pixels
+- [x] `presentation_ordinal`, `prev_presentation_pts`, `next_presentation_pts` on every success package
 
-### ZoomControls (`ui/controls.py`)
-- [x] Implement zoom in button
-- [x] Implement zoom out button
-- [x] Implement zoom reset button
-- [x] Implement zoom level display
-- [x] Zoom label styling: use **red** foreground when any zoom factor shown in the label is not exactly 1×; use default `StaticText` foreground when every displayed factor is exactly 1× (independent vs synchronized modes per Specification §7). Update colors whenever `_update_zoom_display` / theme changes as needed.
-- [x] Integrate with VideoPane widgets for zoom updates
-- [x] **Zoom anchor:** Button-driven zoom should use **center** anchoring; implementation lives primarily in `VideoPane` / `ScalingCalculator` (see Phase 7 — Zoom anchor).
+### Gate
 
-**Unit Tests Required:**
-- [x] Test ZoomControls initialization
-- [x] Test zoom in button increases zoom level
-- [x] Test zoom out button decreases zoom level
-- [x] Test zoom reset button returns to 1.0
-- [x] Test zoom updates both VideoPanes (if synchronized)
-- [x] Test zoom updates individual VideoPane (if independent)
-- [x] Test zoom level display updates correctly
-- [x] Test zoom label color: default when zoom is exactly 1× (both panes independent and synchronized cases); red when either pane (independent) or shared factor (synchronized) differs from 1×
-- [x] **Reset Zoom** button: **disabled** when both panes' zoom factors are exactly 1× (same tolerance as `ZoomControls.is_unit_zoom` / label semantics); **enabled** otherwise; wired to existing full reset (`reset_zoom_pan` behaviour including synchronized pane pairing)
-- [x] **Reset Pan** button: placed **to the right** of the zoom level `StaticText` (see `UI_LAYOUT_DIAGRAM.md` Row 4); **disabled** when **both** panes are at default pan (centered); **enabled** when **either** pane pan differs from default; invokes pan-only reset on **both** panes; tooltip clarifies it does **not** change magnification (Specification §7)
-- [x] Centralize refresh of zoom **label** (text + colour) **and** both buttons' enabled states whenever zoom or pan changes (pane callbacks, load-path resets, button handlers — avoid stale grey state)
-- [x] Tests: Reset Zoom enabled/disabled vs mocked pane zoom levels; Reset Pan enabled/disabled vs mocked pane pan positions; handler calls `reset_pan_only` / equivalent on both panes without altering zoom
-
-### ControlPanel (`ui/controls.py`)
-- [x] Implement container widget (wx.Panel)
-- [x] Implement play/pause/stop buttons
-- [x] **Dual-direction play (Specification §5 / `UI_LAYOUT_DIAGRAM.md` Row 2):** add **Reverse Play** (`◀ Play`, U+25C0 + space + `Play`; fallback `< Play`) immediately **left** of **Forward Play**; rename existing Play to **`▶ Play`** (U+25B6 + space + `Play`; fallback `> Play`). Row order: reverse play, forward play, pause, stop, step backward, step forward.
-- [x] Wire Reverse Play / Forward Play to PlaybackController; `_update_button_states` enables **both** when ≥1 video loaded; while `PLAYING`, reflect active direction (disable or de-emphasize inactive play per Specification §5).
-- [x] Implement frame-step forward/backward buttons
-- [x] Integrate TimelineSlider, SyncControls, ZoomControls
-- [x] Implement ControlPanel layout per UI_LAYOUT_DIAGRAM.md (`_create_layout()`: vertical BoxSizer, rows for timeline slider+label, playback buttons, sync slider+buttons+label, zoom buttons+label)
-- [x] Extend zoom controls row layout per updated `UI_LAYOUT_DIAGRAM.md`: zoom buttons + zoom label + **Reset Pan** (horizontal spacing consistent with existing controls); expose getter if tests/layout need it
-- [x] Integrate with PlaybackController for button actions
-- [x] Implement button event wiring
-- [x] Enable play button only when at least one video is loaded (disabled when no videos loaded)
-- [x] Enable sync (frame offset) controls only when both videos are loaded (disabled when fewer than 2 videos)
-
-**Unit Tests Required:**
-- [x] Test ControlPanel initialization
-- [x] Test forward play button invokes `PlaybackController.play_forward()`
-- [x] Test reverse play button invokes `PlaybackController.play_reverse()`
-- [x] Test pause button triggers PlaybackController.pause()
-- [x] Test stop button triggers PlaybackController.stop()
-- [x] Test frame-step forward button triggers step_forward()
-- [x] Test frame-step backward button triggers step_backward()
-- [x] Test all controls are properly wired
-- [x] Test button states update with playback state
+- **Tests:** `tests/test_frame_cache.py`, `tests/test_frame_result.py`, `tests/test_reference_frames_ffmpeg.py` (PNG generation)
+- **Skip unlock:** tests tagged `requires-BP3` become active
+- **Command:** `./validate.sh`
 
 ---
 
-## Phase 9: Input Handling
+## BP4 — PrefillStrategy + `PtsRange` `(L3)` / `(L1 type)`
 
-### ShortcutManager (`input/shortcut_manager.py`)
-- [x] Add distinct default shortcuts for **reverse play** vs **forward play** when implementing dual-direction playback (keeping pause/stop parity); update tooltip/help strings accordingly.
-- [x] **Reconcile defaults with `Specification.md` §11:** **Space** / **Shift+Space** play semantics; **←/→** ±10 s timeline seek (not frame step); **comma** / **period** frame step (not continuous play); **minus** / **equals** sync ±1; zoom on **Ctrl+[** / **Ctrl+]** per §7.
-- [x] **Focus / routing:** **`MainFrame`** uses **`EVT_CHAR_HOOK`** so **`ShortcutManager`** runs before focused children consume keys.
-- [x] Implement default key bindings
-- [x] Implement key binding registration
-- [x] Implement command dispatch to handlers
-- [x] Implement keyboard event handling (`EVT_CHAR_HOOK` on main frame → `ShortcutManager`)
-- [x] Implement tooltip/help text generation
-- [x] Implement custom binding override support
+**Prerequisite:** BP3 gate passed.
 
-**Unit Tests Required:**
-- [x] Test ShortcutManager initialization
-- [x] Test default key bindings are registered
-- [x] Test key press dispatches to correct command handler
-- [x] Test command handler receives correct command
-- [x] Test custom bindings override defaults
-- [x] Test tooltip generation for all commands
-- [x] Test keyboard event handling (mock wx events)
-- [x] Test modifier key combinations (Ctrl, Alt, Shift)
+**Runtime:** L3 § Prefill Strategy; `PtsRange` is an L1-owned type consumed by L3 (Arch *Prefill strategy*).
 
----
+### Implementation
 
-## Phase 10: Configuration
+- [x] **`PtsRange` type:** bounded inclusive PTS intervals (`start_pts`…`end_pts`) in `sync/presentation_ticks.py`
+- [x] `prefill_ranges() -> list[PtsRange]` — ordered bounded inclusive ranges; chunk sizes **1, 2, 4, 8, 16, 32, 64** nominal frame periods; **no** KDS counts in strategy
+- [x] **PLAYING** forward / reverse: uni-directional chunk list only
+- [x] **PAUSED:** bidirectional alternating ± chunks (+1, −1, +2, −2, …)
+- [x] `prefetch_ranges` / threaded prefetch integration with `FrameCache`
+- [ ] **Cache prefetch integration tests:** background fill completes; `cancel_prefetch` stops in-flight work; protected-range behaviour under eviction policy (depends on BP3 eviction)
+- [ ] **PrefillStrategy errors:** strategy-specific range/generation errors → `ErrorHandler` (beyond `FramesNotGeneratedError` for protected-set misuse)
 
-### SettingsManager (`config/settings_manager.py`)
-- [x] Implement settings file path resolution
-- [x] Implement settings loading from file (JSON or similar)
-- [x] Implement settings saving to file
-- [x] Implement default settings creation
-- [x] Implement settings validation on load
-- [x] Handle missing/corrupted settings file gracefully
+### Gate
 
-**Unit Tests Required:**
-- [x] Test SettingsManager initialization
-- [x] Test default settings creation
-- [x] Test settings loading from valid file
-- [x] Test settings loading from missing file (uses defaults)
-- [x] Test settings loading from corrupted file (error handling)
-- [x] Test settings saving to file
-- [x] Test settings validation on load
-- [x] Test enum value deserialization
+- **Tests:** `tests/test_prefill_strategy.py`, `tests/test_presentation_ticks.py` (`PtsRange` validation)
+- **Skip unlock:** tests tagged `requires-BP4` become active
+- **Command:** `./validate.sh`
 
 ---
 
-## Phase 11: Application Shell
+## BP5 — Comparison clock and scheduling `(L0 + L1)`
 
-### MainFrame (`app/main_frame.py`)
-- [x] Implement wx.Frame subclass
-- [x] Implement menu bar creation
-- [x] Wire File menu: Open Video 1 / Open Video 2 trigger file chooser and load video for that pane
-- [ ] Wire File menu: Close Videos unloads both videos, resets both panes to empty defaults, and resets timeline/sync sliders to 0
-- [x] Wire View menu: Toggle Layout menu item toggles layout orientation and refreshes frame layout
-- [x] Wire View menu: Toggle Scaling Mode menu item toggles scaling mode (independent ↔ match larger)
-- [x] Implement toolbar creation (if needed)
-- [x] Implement window layout (sizers)
-- [x] Integrate LayoutManager for video pane layout
-- [x] Integrate ControlPanel
-- [x] Integrate ShortcutManager
-- [x] Implement window close handler
-- [x] Implement window resize handler
+**Prerequisite:** BP4 gate passed.
 
-**Unit Tests Required:**
-- [x] Test MainFrame initialization
-- [x] Test menu bar creation
-- [ ] Test File menu includes Close Videos and dispatches to close/reset callback
-- [x] Test window layout contains all components
-- [x] Regression: repeated `_create_layout` reuses one video container panel (avoids orphan `wx.Panel` widgets that break layout on toggle)
-- [x] Test window close handler
-- [x] Test window resize updates layout
-- [x] Test integration with LayoutManager
-- [x] Test integration with ControlPanel
-- [x] Test integration with ShortcutManager
+**Runtime:** L0 Comparison clock + L1 Scheduling — Arch *Layer 0*, *Layer 1*, §5 Sync & Timeline.
 
-### Application (`app/application.py`)
-- [x] Implement wx.App subclass or wrapper
-- [x] Implement dependency wiring (create all subsystems)
-- [x] Implement MainFrame creation and display
-- [x] On startup, after showing the main frame, request foreground activation (e.g. `Raise()` / `RaiseLater()` per wxWidgets guidance so the window reliably comes forward on macOS/Linux where `Show()` alone is insufficient). Accept that the OS may still refuse focus in edge launch contexts.
-- [x] Implement application initialization
-- [x] Implement application shutdown/cleanup
-- [x] Implement main event loop
-- [x] Integrate SettingsManager for loading settings
-- [x] Integrate ErrorHandler for global error handling
-- [x] After a successful video load into slot 1 or 2, trigger pane zoom/pan reset per Specification §7 / Architecture (delegate to `VideoPane` or shared helper; ensure CLI/drop/menu paths all hit this)
-- [ ] Implement Close Videos handler that unloads both media slots, resets both panes, restores timeline position + sync offset to 0, and refreshes "no video loaded" control states
+Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 
-**Unit Tests Required:**
-- [x] Test Application initialization
-- [x] Test dependency wiring creates all subsystems
-- [x] Test MainFrame is created and shown
-- [x] Test finalize/startup calls foreground helpers on the main frame after `Show()` (mock `MainFrame`: assert `Raise` or equivalent is invoked as wired)
-- [x] Test application can start without loading media (smoke test)
-- [x] Test application shutdown cleanup
-- [x] Test settings loading on startup
-- [x] Test error handling integration
-- [x] Test `_apply_loaded_video` (or equivalent) invokes zoom/pan reset for the loaded pane(s) consistent with independent vs synchronized zoom mode
-- [ ] Test Close Videos clears both loaded videos, resets both panes, restores timeline/sync sliders to 0, and updates controls/menu state accordingly
+### Implementation
 
-### Entry Point / CLI (`__main__.py` and app startup wiring)
-- [x] Implement command-line parsing with `argparse` (no custom parser)
-- [x] Support up to two optional positional video path arguments in order (`video1`, `video2`)
-- [x] Validate positional argument count with `argparse` `nargs`/usage semantics (0, 1, or 2 allowed; >2 rejected with usage error)
-- [x] Add `--offset` argument parsed as signed integer frame offset (positive/negative supported)
-- [x] Apply parsed `--offset` value to timeline/controller sync offset during startup initialization
-- [x] When one positional video is provided, auto-load it into pane 1 at startup
-- [x] When two positional videos are provided, auto-load both panes at startup in argument order
-- [x] When both videos and `--offset` are provided, startup state reflects all arguments: both videos loaded and sync offset controls/slider positioned to the parsed offset
-- [x] Route CLI-driven video loads through the same validation/load path as menu/drag-drop to avoid duplicated logic
-- [x] Surface CLI load/parse errors through existing error handling flow with clear user-facing messages
+- [x] Master **T** and sync **Δ** stored as integer master ticks (`MASTER_TICKS_PER_SECOND = 10⁹`); UI converts to/from float seconds only at boundaries
+- [x] Slider and ±10 s seeks operate in tick space
+- [x] Frame-step **fallback:** advance **T** by one video 1 nominal frame period when lattice neighbours unknown (`advance_master_by_frame_period`)
+- [x] **Effective navigable range:** `get_effective_range_ticks()` clamps **T** so **T** and **T + Δ** lie in overlap
+- [x] **`TimelineController.get_target_pts_ticks()`:** returns `(target_pts_v1, target_pts_v2)` for current (**T**, **Δ**)
+- [x] Per-stream `target_pts_ticks` from (**T**, **Δ**) via `presentation_pts_ticks_from_seconds` with `stream_start_pts` ruler shared with decode/cache
+- [x] Master **T** / **Δ** are the only intent sources; targets derived once per navigation event or tick
+- [ ] **Scheduling prohibition:** no `int(t × fps)` / CFR frame numbers for cache keys, scheduling targets, or picture identity (CFR helpers chrome-only, clearly marked)
+- [ ] **`InvalidPositionError` / `OutOfRangeError`:** raised on invalid **T**; unit tests for raise paths
+- [ ] Tests: unlike-fps + non-zero **Δ** assert resolved presentation times differ exactly by **Δ** (PTS-aligned fixtures). Extend `tests/test_timeline_ticks.py` (`test_resolved_video2_time_differs_by_sync_offset_ticks`, `test_resolved_pts_ticks_video2_differs_with_offset_unlike_fps`); rewrite `tests/test_timeline_controller.py` goal-state paths (remove CFR-only shims)
 
-**Unit Tests Required:**
-- [x] Test `argparse` parser accepts 0, 1, and 2 positional video arguments
-- [x] Test parser rejects 3+ positional video arguments with usage error
-- [x] Test parser accepts `--offset 0`, positive, and negative integer values
-- [x] Test parser rejects non-integer `--offset` values
-- [x] Test startup with one positional video calls pane-1 load path
-- [x] Test startup with two positional videos calls pane-1 and pane-2 load paths in order
-- [x] Test startup with two positional videos plus `--offset` sets sync offset in controller and updates slider/display state
-- [x] Test startup continues to support normal launch with no positional videos and default offset
+### Gate
 
-### Drag and drop (video files onto panes)
-- [x] Enable drag-and-drop on each `VideoPane` (e.g. `wx.FileDropTarget` or `wx.DropTarget` with file URL/text) so users can drop video files from the OS file manager
-- [x] Route a drop on pane 1 vs pane 2 to the same load path as **File → Open Video 1/2** (reuse `MediaLoader` / `_apply_loaded_video` logic; avoid duplicating validation)
-- [x] Accept only plausible video paths (extension and/or sniffing); show errors via `ErrorHandler` for invalid or unreadable drops
-- [x] Optional: visual affordance when the pointer drags over a pane (e.g. highlight or cursor) and ignore drops on the wrong widget
-- [x] Document behavior in tooltips or help (which pane receives which slot)
-
-**Unit Tests Required:**
-- [x] Drop handler resolves the target pane (1 vs 2) and invokes the same load entry point as menu open (mock `MediaLoader` / application callback)
-- [x] Reject or no-op non-file payloads without crashing; invalid paths surface errors without leaving panes inconsistent
+- **Tests:** `tests/test_timeline_ticks.py`, `tests/test_timeline_controller.py`, `tests/test_presentation_ticks.py` (clock/PTS mapping)
+- **Skip unlock:** tests tagged `requires-BP5` become active
+- **Command:** `./validate.sh`
 
 ---
 
-## Phase 12: Integration & End-to-End
+## BP6 — Delivery orchestration `(L2)`
 
-### Integration Tests
-- [ ] Drag and drop: drop a supported video onto each pane → correct pane loads and displays; unsupported file shows error
-- [ ] Sync offset: changing slider/±1 while **paused** updates both panes immediately; changing while **playing** does not glitch or double-refresh (offset applies via playback path)
-- [ ] Overlay correctness with offset: with non-zero sync offset, pane 1 and pane 2 overlay times/frames reflect different resolved source positions as expected (within rounding/clamp tolerance)
-- [ ] Aspect-ratio correctness: anamorphic/non-square-pixel source displays with correct widescreen geometry (no vertical stretch)
-- [ ] Playback continuity: pause -> step one frame -> play does not jump to an unrelated timestamp on either pane
-- [ ] Reverse play: timeline moves backward in sync; boundary at start; toggle forward ↔ reverse without position glitch
-- [ ] CLI startup: launch with `video1 video2 --offset N` loads both videos and initializes sync offset slider/display to `N` before first interaction
-- [ ] Zoom: button zoom keeps **center** fixed; wheel zoom keeps **cursor** point fixed
-- [ ] Zoom: after loading or replacing a video in a pane, that pane shows 1× default pan (both panes if synchronized zoom); label colour matches non-1× state; **Reset Zoom** / **Reset Pan** enabled states match §7 after load and after arbitrary zoom/pan gestures
-- [ ] Test complete workflow: load two videos → align → step through frames
-- [ ] Test complete workflow: load videos → zoom → pan → step
-- [ ] Test complete workflow: load videos → change layout → verify display
-- [ ] Test complete workflow: load videos → adjust sync → verify alignment
-- [ ] Test complete workflow: load one video → play, pause, step, seek via slider (single-video playback)
-- [ ] Test timeline slider: dragging slider requests and displays frame at new position (panes do not go blank)
-- [ ] Test playback: when Play is active, video panes update (timer-driven tick; panes do not go blank)
-- [ ] Test error scenarios: load invalid file → verify error message
-- [ ] Test error scenarios: load unsupported format → verify error message
-- [ ] Test performance: rapid frame stepping with large videos
-- [ ] Test performance: zoom/pan operations during playback
+**Prerequisite:** BP5 gate passed.
 
-### Documentation
-- [ ] Write user documentation (how to use the application)
-- [x] Document keyboard shortcuts (**normative:** `Specification.md` §§3–7 & §11 table; **quick reference:** `README.md`; **engineering:** `Architecture.md` §9 — implementation still pending)
-- [ ] Write developer documentation (architecture overview)
-- [ ] Document extension points for future features
+**Runtime:** L2 Frame delivery — Arch §6 Playback & Stepping; Spec *Frame delivery by navigation mode*, *Acyclic rule*.
 
-### Polish
-- [x] Drag-and-drop onto video panes (see Phase 11: Drag and drop)
-- [ ] Add tooltips to all UI controls
-- [ ] Add status bar with helpful information
-- [ ] Add about dialog
-- [ ] Verify cross-platform compatibility (macOS, Linux)
+### Implementation
+
+**Core delivery:**
+
+- [ ] **`DeliveryMode`** enum and **`deliver_at_targets(mode, target_pts_v1, target_pts_v2)`** — normative seek entry point (preview vs committed)
+- [ ] **`PlaybackController` uses `TimelineController.get_target_pts_ticks()`** exclusively for scheduling targets (no parallel PTS derivation in L2)
+- [ ] **Seek-class** (scrub drag preview, scrub release, ±10 s, load, REPL `seek-*`, paused **Δ** change): paired paint when both `FrameResult`s ready
+- [ ] **Seek-class error placeholders:** paired paint when one stream missing or error status (placeholder `FrameResult` per pane)
+- [ ] **Single-video mode:** only loaded stream decodes; other pane gets placeholder `FrameResult`
+- [ ] **Play timer:** per-stream `request_committed`; **per-pane** paint when each package ready
+- [ ] **`tick(delta)`** advances **T** in master tick space (continuous play timer path)
+- [ ] **Boundary halt** (Spec §5): at min/max navigable **T** during play → **PAUSED** at clamped **T** (not **STOPPED**); fix `test_tick_stops_at_end_of_video` / `test_tick_reverse_stops_at_timeline_start`
+- [ ] **Play from STOPPED:** one committed delivery at start **T** via `deliver_at_targets` (**paired paint**), then timer ticks with **per-pane** paint without duplicate delivery at same **T**
+- [ ] **Stop** (Spec §5): **T** = 0, slider/panes at start, **no** cache `invalidate()` — `deliver_at_targets` committed paired paint at start PTS
+- [ ] **Acyclic delivery:** at most one **T** propagation + one reconciliation per step; reconciliation must not re-issue `request_*` in the same event
+- [ ] **Paused sync Δ change:** committed refresh of video 2 at **T + Δ** (visible pane update); video 1 stays at **T**
+- [x] **Sync Δ while PLAYING:** no mid-tick committed refresh; change applies on **next play tick** only
+- [ ] Wire `cancel_prefetch` before discrete step; prefill per **playback state** after step/seek (power-of-2 chunked strategy)
+- [ ] **`PrefillStrategy = None` when STOPPED** (no background prefill at rest)
+- [ ] Continuous mode: disallow serving stale cache-floor pictures once **T** advanced
+- [ ] Stale prefetch cannot race with continuous play after scrub-release → play
+
+**PlaybackController shell (interim wiring — extend under goal delivery above):**
+
+- [x] `PlaybackState` enum; state machine STOPPED ↔ PLAYING ↔ PAUSED
+- [x] `play_forward` / `play_reverse` / `pause` / `stop`; frame step forward/backward
+- [x] Frame requests delegated via `FrameCache` (no direct decoder calls from controller)
+- [x] Reverse ↔ forward toggle during **PLAYING** without timeline jump
+- [x] `PlaybackStateError` defined; integrate with `TimelineController` and `ErrorHandler`
+
+**L2 unit tests:**
+
+- [ ] Paired paint only on seek-class events (scrub drag/release, ±10 s, load, REPL seek, paused Δ change)
+- [ ] Per-pane paint on play timer; unlike-fps: V2 may update when V1 repeats
+- [x] State machine, reverse play, pause → step → play continuity, CANCELLED/error handling
+
+### Gate
+
+- **Tests:** `tests/test_playback_controller.py` (mock cache for pure L2; real cache smoke optional)
+- **Skip unlock:** tests tagged `requires-BP6` become active
+- **Command:** `./validate.sh`
+
+---
+
+## BP7 — Lattice-led frame step `(L0 + L1 + L2 + L3 integration)`
+
+**Prerequisite:** BP6 gate passed.
+
+**Runtime:** Cross-layer — Spec *Frame stepping (PTS-first)*; Arch *Lattice-led frame step*.
+
+### Implementation
+
+- [ ] **Lattice-led step:** `.` / `,` choose V1 `target_pts` from `next_presentation_pts` / `prev_presentation_pts` when known → **propagate T** from V1 target → derive V2 at **T + Δ** → deliver → **reconcile T** once from V1 delivered `presentation_key`; update intent chrome once
+- [ ] **Frame step delivery:** per-stream `request_committed`; **per-pane** paint (not paired seek paint)
+- [ ] **Discrete mode:** no backward flash on forward step when **T** increased
+- [ ] Forward step: monotonic `presentation_key` per stream (hold allowed on sparse lattice); O(1) decode per stream when target inside filled KDS
+- [ ] REPL `step` uses committed path (same as UI frame step)
+
+**Integration acceptance (step-focused):**
+
+- [ ] **MT-00 / MT-01:** Load + frame step — one forward step; pane overlays match committed packages; no prefetch-cursor jump
+- [ ] **MT-02:** Backward step batch returns to start anchor picture
+- [ ] **MT-04 / MT-05:** Forward step no backward flash; backward step from middle returns to anchor
+- [ ] **MT-09:** Step forward/backward/forward — V1 presentation continuity at checkpoints
+- [ ] **MT-16:** Second CFR sample first step advances one frame
+
+### Gate
+
+- **Tests:** `tests/test_playback_controller.py` (frame-step goal cases); `tests/test_manual_suite_integration.py` MT-00, MT-01, MT-02, MT-04, MT-05, MT-09, MT-16 (when `RUN_GUI_INTEGRATION=1`)
+- **Skip unlock:** tests tagged `requires-BP7` become active
+- **Command:** `./validate.sh`; scoped GUI integration as above
+
+---
+
+## BP8 — Presentation wiring `(L4)`
+
+**Prerequisite:** BP7 gate passed.
+
+**Runtime:** L4 — Arch §1 Application Shell, §7 Render Layer, §8 Layout & Controls.
+
+### Implementation
+
+**Pane overlays (committed truth):**
+
+- [ ] Pane overlays (`Time:` / `Frame:`) from delivery package only: `presentation_time_seconds`, `presentation_ordinal`, `presentation_key` of **the bitmap on screen** — never CFR index at a newer **T**
+- [ ] Video 2 overlay uses its resolved instant (**T + Δ**); must not derive frame from video 1 **T** alone
+- [ ] `VideoPane.set_playback_info` docstring and usage: both arguments from committed picture, not mixed intent/delivery
+
+**Timeline slider and scrub lifecycle:**
+
+- [ ] Wire `TODO(build-l4)` stubs in Application/controls to BP6 `deliver_at_targets`
+- [ ] **Control-panel position label:** intent **T** in **seconds only** (Spec § *Intent chrome* — no frame ordinals on label)
+- [ ] **Scrub drag:** `PrefillStrategy = None`, `cancel_prefetch`, `request_preview` / paired preview paint; no `fill_kds`
+- [ ] **Scrub release** (and click-jump): committed `fill_kds` + frame-accurate picture (last cached PTS ≤ target); prefill per **playback state** table
+- [ ] **Scrub while PLAYING:** drag start → remember direction, **PAUSED** (**T** unchanged), preview path; release → committed + prefill; resume prior direction if was playing
+- [ ] Distinguish thumb drag from release (`EVT_SCROLL_THUMBRELEASE` or equivalent); programmatic slider updates during play must not enter keyframes-only mode
+- [ ] **Slider drag UX polish (non-normative):** rate-limit preview seeks during fast scrub if needed
+
+**Scrub behaviour tests (cache + UI):**
+
+- [ ] Drag never calls `fill_kds` or `prefetch_ranges`; release fills full KDS; drag start cancels prefetch
+- [ ] **PAUSED** → bidirectional ± prefill after release; **PLAYING** → uni-directional prefill after release
+
+**Application playback timer:**
+
+- [x] Play timer calls `PlaybackController.tick(delta)` only — does **not** call `TimelineController.set_position` on the timer path
+- [x] Pause/stop timer events reset wall-clock baseline (`_last_tick_time`) so resume does not apply elapsed pause time as a playback delta
+
+**L4 unit tests:**
+
+- [x] `test_repl_status_summary_uses_committed_pane_frames` — `committed_f*` from pane overlay, not CFR-at-**T** *(interim)*
+- [x] `test_first_forward_step_frame_not_prefetch_cursor` — MT-00 class *(interim path)*
+- [ ] Control-panel label seconds-only (`test_timeline_label_*` — remove frame-ordinal assertions)
+- [ ] Pane overlay checkpoints: **Time:** / **Frame:** from committed delivery package at seek/step (rewrite `test_pane_time_matches_intent_slider_ms_at_checkpoint`)
+
+**Appendix A shell re-verify (goal paths):**
+
+- [ ] Phases 6–11 widgets route through BP6/BP8 delivery (not interim `request_frames_at_current_position` shims)
+- [ ] Timeline slider: replace interim single-path seek with drag/release split
+
+**Integration acceptance (scrub + overlays):**
+
+- [ ] Timeline scrub **drag:** keyframe-only preview, prefill off, paired paint (panes do not go blank)
+- [ ] Timeline scrub **release:** frame-accurate committed pictures + prefill per **playback state**
+- [ ] Scrub while **PLAYING:** implicit pause on drag start; resume prior direction on release
+- [ ] Pane **Time:** at checkpoints match **T** and **T + Δ** respectively (PTS-aligned)
+- [ ] Control-panel label intent **T** seconds only
+- [ ] Anamorphic source: correct widescreen geometry (Phase 7 unit test + integration fixture)
+
+### Gate
+
+- **Tests:** `tests/test_ui_controls.py`, `tests/test_video_pane.py`, `tests/test_application.py`, `tests/test_layout_manager.py`, `tests/test_main_frame.py`, `tests/test_shortcut_manager.py`
+- **Skip unlock:** tests tagged `requires-BP8` become active
+- **Command:** `./validate.sh`
+
+---
+
+## BP9 — REPL + end-to-end acceptance
+
+**Prerequisite:** BP8 gate passed.
+
+**Runtime:** L4 Script REPL + Phase 12 integration — Spec §14; Arch *Script REPL*.
+
+### Implementation
+
+**REPL command set (extend wired verbs to goal delivery):**
+
+- [x] `--repl` mode: stdin thread + wx.Timer on GUI thread; `OK:` / `ERR:` + `_repl_status_summary()`
+- [x] Verbs: `step`, `play`, `stop`, `offset-relative`, `offset-absolute`, `seek-relative`, `seek-absolute`, `info`, `quit` (`ReplCommand` constants)
+- [x] Blank lines and `#` comments ignored; motion commands require ≥1 loaded video; `info` / `quit` always allowed
+- [x] Timed `play`: auto-pause after |N| timeline seconds; defer final `OK:` until then; queue stdin during timed play
+- [x] `info` multiline checkpoint: `timeline_slider_ms` = intent **T**; `video1:` / `video2:` = committed overlays; ends with `playback_state=`
+- [x] One-liner: `intent_T=… committed_f1=… committed_f2=… sync=… state=…`
+- [ ] **`seek-relative` / `seek-absolute`:** committed path (float → **T** → PTS → KDS fill → last cached PTS ≤ target), not interim shims
+- [ ] **Invalid timeline position** on REPL seek → `ERR:` (wire `InvalidPositionError` from BP5)
+- [ ] REPL `info`: `timeline_label` seconds-only when control-panel label fixed (BP8)
+- [ ] REPL one-liner and pane **Frame:** read `presentation_ordinal` from delivery package (not `get_committed_frame_index()` shim)
+
+**REPL infrastructure:**
+
+- [x] `PlayPerfRecorder` + `VC_PLAY_PERF` emission; parsing helpers
+- [x] Integration protocol helpers: `REPL_READY_MARKER`, `INFO_DONE_PREFIX`, `VC_PLAY_PERF` prefix
+- [x] Parser + dispatch; REPL `stop`: no cache `invalidate()`; calls `cancel_prefetch`
+- [x] Motion without loaded video → `ERR: no video loaded`
+- [x] GUI integration suite scaffold (`test_manual_suite_integration.py`; gate `RUN_GUI_INTEGRATION=1`)
+
+**Integration acceptance (remaining):**
+
+- [ ] **MT-03 / MT-10:** Committed seek (`seek-absolute`, ±10 s) — **paired paint**, frame-accurate PTS (not keyframe-only)
+- [ ] **MT-06–08 / MT-11 / MT-14:** Play forward/reverse — **per-pane** paint; boundary halt → **PAUSED** at clamped **T**
+- [ ] **MT-12:** Sync Δ change + step — V2 at **T + Δ**; paused Δ → committed V2 refresh (V1 at **T**)
+- [ ] **MT-13:** Play → **timeline scrub** → play handoff without frozen pane (real wx scrub, not REPL seek surrogate alone)
+- [ ] **MT-15:** Unlike-fps pair — **Time** aligned at Δ=0; **Frame** may differ; per-pane cadence on play/step
+- [ ] **PERF / MT-PERF:** Timed play delivery ≤ 2× V1 nominal frame period (`VC_PLAY_PERF`); no “frame index up while time flat” patterns
+
+**Workflows and controls (Appendix A — full re-verify):**
+
+- [ ] Drag-and-drop onto each pane loads correct slot; unsupported file shows error
+- [ ] CLI startup: `video1 video2 --offset N` loads both + sync slider before interaction
+- [ ] Pause → step → play does not jump to unrelated timestamp
+- [ ] Zoom: center-anchored buttons, cursor-anchored wheel; load/close resets; Reset Zoom / Reset Pan per Spec §7
+- [ ] Complete workflows: load two videos → align → step; zoom/pan/step; layout toggle; sync adjust; single-video play/pause/step/seek
+- [ ] Error scenarios: invalid file, unsupported format — clear user message
+- [ ] Performance: rapid frame stepping; zoom/pan during playback
+
+**Downstream docs (non-blocking):**
+
+- [ ] Rewrite operator markdown (MANUAL, UI layout diagrams, TestSuite expectations, CONTRIBUTING/testing guides) to match Spec/Arch
+
+### Gate
+
+- **Tests:** `tests/test_script_repl.py`, `tests/test_play_perf.py`, `tests/test_manual_suite_repl_io.py`, `tests/test_manual_suite_integration.py`, `tests/test_main.py` (CLI)
+- **Skip unlock:** tests tagged `requires-BP9` become active
+- **Command:** `./validate.sh`; `RUN_GUI_INTEGRATION=1 poetry run pytest tests/test_manual_suite_integration.py -v`
+
+---
+
+## Appendix A — Foundation shell (pre-built wx scaffold)
+
+**Not a delivery gate on its own.** Re-verified under BP8 (scrub/overlays) and BP9 (workflows). Checkboxes record scaffold behaviour verified before goal delivery rewiring.
+
+### Phase 7: Rendering (`render/video_pane.py`)
+
+- [x] wx panel, paint, zoom, pan, scaling modes, matched bounding box
+- [x] Overlays: filename + size, dimensions + FPS, time/frame, zoom level
+- [x] Click empty pane → file chooser; mouse drag pan, wheel zoom, Shift-drag region zoom
+- [x] Zoom/pan persistence across seeks/steps; reset on load (both panes if synchronized zoom)
+- [x] Pan-only reset API + unit tests
+- [x] SAR/DAR display geometry in unit tests (`test_video_pane.py` anamorphic case)
+- [x] `RenderingError` — unit tests
+
+### Phase 8: UI components
+
+- [x] **LayoutManager:** orientation/scaling toggle, pane sizing — unit tests
+- [x] **TimelineSlider:** slider widget, range, position handler, display hook — unit tests *(scrub lifecycle: BP8)*
+- [x] **SyncControls:** offset slider, ±1 buttons, display, refresh when paused/stopped, defer when playing — unit tests *(committed delivery: BP6/BP8)*
+- [x] **ZoomControls:** zoom in/out/reset, red label when not 1×, Reset Pan button per Spec §7 — unit tests
+- [x] **ControlPanel:** play/pause/stop/step buttons; play enabled ≥1 video; sync enabled both videos; inactive-direction play button disabled while **PLAYING** — unit tests
+
+### Phase 9: Input (`input/shortcut_manager.py`)
+
+- [x] Spec §11 default keyboard bindings
+- [x] `EVT_CHAR_HOOK` on main frame; custom binding overrides; tooltips — unit tests
+
+### Phase 10: Configuration (`config/settings_manager.py`)
+
+- [x] Load/save/validate settings JSON; graceful missing/corrupt file — unit tests
+
+### Phase 11: Application shell
+
+- [x] **MainFrame:** menus, layout, shortcuts — unit tests
+- [x] **Application:** wiring, startup foreground activation, load zoom reset, Close Videos full reset, event loop — unit tests
+- [x] **CLI** (`__main__.py`): argparse, 0–2 positional videos, `--offset`, shared load path — unit tests
+- [x] **Drag and drop:** per-pane drop target, shared load path, validation — unit tests
+
+**KeyBinding** (`input/shortcut_manager.py`): [x] wx key codes, validation — unit tests *(listed in BP1 scope; shell-adjacent)*
+
+---
+
+## Appendix B — Checklist maintenance notes
+
+- **Pipeline layers (runtime):** Only [Architecture.md](Architecture.md) *Pipeline layers (normative)* defines L0–L4 ownership.
+- **Build phases (this file):** BP0–BP9 define linear implementation and test gates only.
+- **Checkbox rule:** `[x]` means the current tree matches the bullet as written. Interim behaviour must say **(interim)** in the bullet.
+- **Normative sources only:** Spec + Arch drive checkboxes; operator markdown is BP9 downstream refresh.
+- **Play-direction affordance (Spec §5):** Disabling the inactive-direction play button while **PLAYING** satisfies “de-emphasize”.
+- **Integration hygiene (non-blocking):** Rename reference-frame bisect dirs (`L1_decoder_pts` → `bisect_decoder`, etc.) per Arch *Reference-frame bisect labels*.
+
+---
+
+## Future / non-normative v1
+
+Out of scope for goal-state completion; Spec §9 notes software decode for v1.
+
+- [ ] Hardware video acceleration (future release)
+- [ ] Tooltips on all UI controls (partial coverage exists)
+- [ ] Status bar with helpful information
+- [ ] About dialog
+- [ ] Cross-platform verification pass (macOS, Linux)
 - [ ] Performance optimization pass
 - [ ] UI/UX refinement
 
 ---
 
-## Testing Strategy Summary
+## Testing strategy
 
-Each module should have:
-1. **Unit tests** for all public methods and edge cases
-2. **Integration tests** with real dependencies (where feasible)
-3. **Mock-based tests** for external dependencies (wxPython, PyAV)
-4. **Error path tests** for all error conditions
-5. **Edge case tests** for boundary conditions
+Each module: unit tests for public API and error paths; mock wxPython/PyAV per project conventions (context managers, not decorators). Test files mirror `src/` under `tests/`.
 
-Test files should be in `tests/` directory mirroring the source structure.
+**Test policy:** After Phase 0 purge, tests for not-yet-gated BPs use `@unittest.skip("requires-BPn")`. Un-skip when that BP's gate passes. Active `validate.sh` run (2026-06-14): **99 passed**, 442 skipped.
 
-### Testing wxPython Components
+### Test inventory by build phase
 
-- wxPython components should be mocked in unit tests
-- No test fixtures are currently available for wxPython widgets
-- Use context manager-based mocking (e.g., `unittest.mock.patch`) rather than decorators, following the project's testing conventions
-- Consider third-party libraries for wxPython mocking if needed (open to suggestions)
+| File | BP | Role |
+|------|-----|------|
+| `tests/test_frame_result.py` | BP1 | Delivery package fields |
+| `tests/test_video_metadata.py`, `tests/test_media_loader.py` | BP1 | Metadata and load |
+| `tests/test_scaling_calculator.py`, `tests/test_settings.py`, `tests/test_settings_manager.py` | BP1 | Utilities |
+| `tests/test_error_handler.py`, `tests/test_error_dialog.py` | BP1 | Errors |
+| `tests/test_video_decoder.py` | BP2 | KDS decoder **active** |
+| `tests/test_frame_cache.py` | BP3 | KDS cache **active** |
+| `tests/test_reference_frames_ffmpeg.py` | BP3 | FFmpeg cross-check **active** (PNG gen) |
+| `tests/test_prefill_strategy.py`, `tests/test_presentation_ticks.py` | BP4 | Prefill + `PtsRange` **active** |
+| `tests/test_timeline_ticks.py`, `tests/test_timeline_controller.py` | BP5 | Clock + scheduling |
+| `tests/test_playback_controller.py` | BP6–BP7 | Delivery **active** (BP7 adds step goal cases) |
+| `tests/test_video_pane.py`, `tests/test_application.py`, `tests/test_ui_controls.py` | BP8 | Presentation |
+| `tests/test_layout_manager.py`, `tests/test_main_frame.py`, `tests/test_shortcut_manager.py` | BP8 | Shell widgets |
+| `tests/test_script_repl.py`, `tests/test_play_perf.py`, `tests/test_manual_suite_repl_io.py` | BP9 | REPL |
+| `tests/test_manual_suite_integration.py`, `tests/test_main.py` | BP9 | GUI acceptance + CLI |
 
-### Test Data
+### Verification commands (checklist maintenance)
 
-- Test video files are available in `tests/sample_data/`
-- Use `file_example_AVI_*.avi` files for testing video decoding and metadata extraction
+```bash
+# Goal APIs (expect matches in src/)
+rg -l 'deliver_at_targets|seek_to_keyframe|request_committed' src/
+
+# Removed legacy APIs (expect no matches in src/)
+rg -l 'decode_at_presentation_time|request_prefill_frame' src/
+
+# Boundary halt tests (goal: PAUSED not STOPPED at timeline end)
+rg 'PlaybackState.STOPPED' tests/test_playback_controller.py
+```
