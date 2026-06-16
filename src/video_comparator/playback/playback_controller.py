@@ -291,6 +291,15 @@ class PlaybackController:
         self._last_position_ticks = self.timeline_controller.get_master_position_ticks()
         self.deliver_at_targets(mode, target_v1, target_v2)
 
+    def refresh_on_sync_offset_change(self) -> None:
+        """Committed paired delivery after paused **Δ** change (video 2 at **T + Δ**; video 1 at **T**).
+
+        No-op while **PLAYING** — sync offset applies on the next play tick only (Spec §5).
+        """
+        if self.state == PlaybackState.PLAYING:
+            return
+        self.deliver_current(DeliveryMode.COMMITTED)
+
     def _request_stream(
         self,
         video_id: int,

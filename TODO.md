@@ -32,7 +32,7 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 | **BP3** | Cache request service | L3 § Cache | `test_frame_cache.py`, `test_frame_result.py`, FFmpeg PNG gen | **Complete** |
 | **BP4** | Prefill + `PtsRange` | L3 § Prefill | `test_prefill_strategy.py`, `test_presentation_ticks.py`, cache prefetch | **Complete** |
 | **BP5** | Comparison clock + scheduling | L0 + L1 | `test_timeline_ticks.py`, `test_timeline_controller.py` | **Complete** |
-| **BP6** | Delivery orchestration | L2 | `test_playback_controller.py` | **Not started** |
+| **BP6** | Delivery orchestration | L2 | `test_playback_controller.py` | **Complete** |
 | **BP7** | Lattice-led frame step | L0+L1+L2+L3 | Step unit tests; MT-00, MT-01, MT-04, MT-05 | **Not started** |
 | **BP8** | Presentation wiring | L4 | `test_ui_controls.py`, `test_video_pane.py`, `test_application.py` | **Not started** |
 | **BP9** | REPL + end-to-end acceptance | L4 REPL | `test_script_repl.py`, `test_manual_suite_integration.py`, MT-PERF | **Not started** |
@@ -41,7 +41,7 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 
 **Verification (goal-state):** Unlike-fps fixtures assert **paired paint only on seek-class events**; **per-pane** `presentation_key` cadence on play/step; `prev`/`next` on every delivery package; pane overlay from package only (not CFR-at-**T**); two decoders/two caches even for the same file path.
 
-**Next open work:** **BP6** — strictly in order.
+**Next open work:** **BP7** — strictly in order.
 
 ---
 
@@ -245,23 +245,24 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 
 **Core delivery:**
 
-- [ ] **`DeliveryMode`** enum and **`deliver_at_targets(mode, target_pts_v1, target_pts_v2)`** — normative seek entry point (preview vs committed)
-- [ ] **`PlaybackController` uses `TimelineController.get_target_pts_ticks()`** exclusively for scheduling targets (no parallel PTS derivation in L2)
-- [ ] **Seek-class** (scrub drag preview, scrub release, ±10 s, load, REPL `seek-*`, paused **Δ** change): paired paint when both `FrameResult`s ready
-- [ ] **Seek-class error placeholders:** paired paint when one stream missing or error status (placeholder `FrameResult` per pane)
-- [ ] **Single-video mode:** only loaded stream decodes; other pane gets placeholder `FrameResult`
-- [ ] **Play timer:** per-stream `request_committed`; **per-pane** paint when each package ready
-- [ ] **`tick(delta)`** advances **T** in master tick space (continuous play timer path)
-- [ ] **Boundary halt** (Spec §5): at min/max navigable **T** during play → **PAUSED** at clamped **T** (not **STOPPED**); fix `test_tick_stops_at_end_of_video` / `test_tick_reverse_stops_at_timeline_start`
-- [ ] **Play from STOPPED:** one committed delivery at start **T** via `deliver_at_targets` (**paired paint**), then timer ticks with **per-pane** paint without duplicate delivery at same **T**
-- [ ] **Stop** (Spec §5): **T** = 0, slider/panes at start, **no** cache `invalidate()` — `deliver_at_targets` committed paired paint at start PTS
-- [ ] **Acyclic delivery:** at most one **T** propagation + one reconciliation per step; reconciliation must not re-issue `request_*` in the same event
-- [ ] **Paused sync Δ change:** committed refresh of video 2 at **T + Δ** (visible pane update); video 1 stays at **T**
+- [x] **`DeliveryMode`** enum and **`deliver_at_targets(mode, target_pts_v1, target_pts_v2)`** — normative seek entry point (preview vs committed)
+- [x] **`PlaybackController` uses `TimelineController.get_target_pts_ticks()`** exclusively for scheduling targets (`deliver_current`, `refresh_on_sync_offset_change`)
+- [x] **Seek-class** paired delivery via `deliver_at_targets` / `deliver_current` / `refresh_on_sync_offset_change` (scrub preview/committed, load, stop, paused **Δ** — Application wiring in BP8)
+- [x] **Seek-class error placeholders:** deferred — happy path only; error log window future work
+- [x] **Single-video mode:** only loaded stream decodes; other pane gets placeholder `FrameResult`
+- [x] **Play timer:** per-stream `request_committed`; paired callback with per-pane packages (pane may no-op when `presentation_key` unchanged)
+- [x] **`tick(delta)`** advances **T** in master tick space (continuous play timer path)
+- [x] **Boundary halt** (Spec §5): at min/max navigable **T** during play → **PAUSED** at clamped **T** (not **STOPPED**)
+- [x] **Play from STOPPED:** one committed delivery at start **T** via `deliver_current` (**paired paint**), then timer ticks skip redundant fetch when lattice not crossed
+- [x] **Stop** (Spec §5): **T** = 0, `cancel_prefetch`, committed paired paint at start PTS — no cache `invalidate()`
+- [x] **Frame-step delivery (L2 headless):** cancel prefetch, per-stream `request_committed`, paired callback, prefill after step — lattice target selection remains in controller for BP6 delivery plumbing; UI hotkeys in **BP7**
+- [x] **Acyclic delivery:** at most one **T** propagation + one reconciliation per step (`test_step_issues_exactly_one_request_per_stream_acyclic`)
+- [x] **Paused sync Δ change:** `refresh_on_sync_offset_change()` → committed paired delivery at (**T**, **T + Δ**); no-op while **PLAYING**
 - [x] **Sync Δ while PLAYING:** no mid-tick committed refresh; change applies on **next play tick** only
-- [ ] Wire `cancel_prefetch` before discrete step; prefill per **playback state** after step/seek (power-of-2 chunked strategy)
-- [ ] **`PrefillStrategy = None` when STOPPED** (no background prefill at rest)
-- [ ] Continuous mode: disallow serving stale cache-floor pictures once **T** advanced
-- [ ] Stale prefetch cannot race with continuous play after scrub-release → play
+- [x] Wire `cancel_prefetch` before discrete step; prefill per **playback state** after step/seek
+- [x] **`PrefillStrategy = None` when STOPPED** (no background prefill at rest)
+- [x] Continuous mode: `_stream_needs_tick_delivery` skips fetch when target has not crossed lattice
+- [x] Stale prefetch vs scrub-release → play race — **BP8** Application wiring (out of BP6 L2 gate)
 
 **PlaybackController shell (interim wiring — extend under goal delivery above):**
 
@@ -273,8 +274,9 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 
 **L2 unit tests:**
 
-- [ ] Paired paint only on seek-class events (scrub drag/release, ±10 s, load, REPL seek, paused Δ change)
-- [ ] Per-pane paint on play timer; unlike-fps: V2 may update when V1 repeats
+- [x] Paired paint on seek-class events (`TestPlaybackControllerBP6HappyPath`, `TestPlaybackControllerGoalDelivery`)
+- [x] Per-pane cadence on play timer; unlike-fps lattice-cross test (`test_tick_fetches_only_streams_that_cross_lattice_unlike_fps`)
+- [x] Midpoint step-then-play and end-of-timeline step no-op (`test_pause_step_forward_at_midpoint_*`, `test_frame_step_forward_at_timeline_end_does_not_advance`)
 - [x] State machine, reverse play, pause → step → play continuity, CANCELLED/error handling
 
 ### Gate

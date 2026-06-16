@@ -501,7 +501,7 @@ class Application:
         if self.playback_controller is None:
             return
         if self.playback_controller.state != PlaybackState.PLAYING:
-            self.playback_controller.deliver_current()
+            self.playback_controller.refresh_on_sync_offset_change()
 
     def _create_playback_timer(self) -> None:
         """Create and bind the playback advance timer (call tick when playing)."""

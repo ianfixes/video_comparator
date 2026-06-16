@@ -223,17 +223,27 @@ class TestPlaybackController(unittest.TestCase):
         controller.frame_step_forward()
         self.assertEqual(self.timeline_controller.current_position, initial_position)
 
-    def test_pause_step_forward_then_play_resumes_from_stepped_position(self) -> None:
-        """Pause -> step -> play advances **T** monotonically in tick space without jump."""
+    def _effective_midpoint_seconds(self) -> float:
+        """Midpoint of the current effective navigable range (adapts if durations or Δ change)."""
+        min_s, max_s = self.timeline_controller.get_effective_range()
+        return (min_s + max_s) / 2.0
+
+    def _effective_max_seconds(self) -> float:
+        _, max_s = self.timeline_controller.get_effective_range()
+        return max_s
+
+    def test_pause_step_forward_at_midpoint_then_play_advances_monotonically(self) -> None:
+        """Pause at timeline midpoint -> step -> play tick advances **T** without clamping at the end."""
         controller = self._controller()
         controller.play()
-        controller.tick(0.1)
+        self.timeline_controller.set_position(self._effective_midpoint_seconds())
         controller.pause()
 
         ticks_after_pause = self.timeline_controller.get_master_position_ticks()
         controller.frame_step_forward()
         stepped_ticks = self.timeline_controller.get_master_position_ticks()
         self.assertGreater(stepped_ticks, ticks_after_pause)
+        self.assertLess(stepped_ticks, seconds_to_master_ticks(self._effective_max_seconds()))
 
         controller.play()
         controller.tick(0.1)
@@ -241,6 +251,18 @@ class TestPlaybackController(unittest.TestCase):
 
         self.assertGreater(ticks_after_resume_tick, stepped_ticks)
         self.assertEqual(ticks_after_resume_tick, stepped_ticks + seconds_to_master_ticks(0.1))
+
+    def test_frame_step_forward_at_timeline_end_does_not_advance(self) -> None:
+        """At the effective range maximum, frame-step forward is a no-op (paused or playing)."""
+        controller = self._controller()
+        controller.play()
+        self.timeline_controller.set_position(self._effective_max_seconds())
+        controller.pause()
+
+        ticks_at_end = self.timeline_controller.get_master_position_ticks()
+        controller.frame_step_forward()
+        self.assertEqual(self.timeline_controller.get_master_position_ticks(), ticks_at_end)
+        self.assertEqual(self.timeline_controller.current_position, self._effective_max_seconds())
 
     def test_tick_stops_at_end_of_video(self) -> None:
         """Forward play halts at the timeline end as PAUSED (Spec §5; STOPPED reserved for user Stop)."""
@@ -572,3 +594,261 @@ class TestPlaybackControllerGoalDelivery(unittest.TestCase):
         controller.frame_step_forward()
         self.assertEqual(self.frame_cache_video1.request_committed.call_count, 1)
         self.assertEqual(self.frame_cache_video2.request_committed.call_count, 1)
+
+
+class TestPlaybackControllerBP6HappyPath(unittest.TestCase):
+    """BP6 L2 happy path: seek-class paired delivery, play tick cadence, stop/load, paused Δ."""
+
+    def setUp(self) -> None:
+        self.metadata_30fps = VideoMetadata(
+            file_path=Path("/test/video1.avi"),
+            duration=10.0,
+            fps=30.0,
+            width=1920,
+            height=1080,
+            pixel_format="yuv420p",
+            total_frames=300,
+            time_base=0.001,
+        )
+        self.metadata_24fps = VideoMetadata(
+            file_path=Path("/test/video2.avi"),
+            duration=10.0,
+            fps=24.0,
+            width=1920,
+            height=1080,
+            pixel_format="yuv420p",
+            total_frames=240,
+            time_base=0.001,
+        )
+        self.timeline_controller = TimelineController(self.metadata_30fps, self.metadata_24fps)
+        self.decoder_video1 = MagicMock(spec=VideoDecoder)
+        self.decoder_video1.metadata = self.metadata_30fps
+        self.decoder_video2 = MagicMock(spec=VideoDecoder)
+        self.decoder_video2.metadata = self.metadata_24fps
+        self.frame_cache_video1 = MagicMock(spec=FrameCache)
+        self.frame_cache_video2 = MagicMock(spec=FrameCache)
+        wire_frame_cache_playback_fetch(self.frame_cache_video1, self.frame_cache_video2)
+        self.error_handler = MagicMock(spec=ErrorHandler)
+        self.callbacks: list[tuple[FrameResult, FrameResult, float, int, float, int]] = []
+
+    def _controller(self, *, video2: bool = True) -> PlaybackController:
+        return PlaybackController(
+            self.timeline_controller,
+            self.decoder_video1,
+            self.decoder_video2 if video2 else None,
+            self.frame_cache_video1,
+            self.frame_cache_video2,
+            self.error_handler,
+            frame_callback=lambda r1, r2, t1, f1, t2, f2: self.callbacks.append((r1, r2, t1, f1, t2, f2)),
+        )
+
+    @staticmethod
+    def _result(key: int, *, next_pts: Optional[int] = None, prev_pts: Optional[int] = None) -> FrameResult:
+        return FrameResult(
+            frame=np.zeros((4, 4, 3), dtype=np.uint8),
+            status=FrameRequestStatus.SUCCESS,
+            presentation_key=key,
+            next_presentation_pts=next_pts,
+            prev_presentation_pts=prev_pts,
+        )
+
+    def test_deliver_current_uses_timeline_target_pts_ticks(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(2.0)
+        self.timeline_controller.set_sync_offset(3)
+        expected_v1, expected_v2 = self.timeline_controller.get_target_pts_ticks()
+
+        controller.deliver_current(DeliveryMode.COMMITTED)
+
+        self.frame_cache_video1.request_committed.assert_called_once_with(expected_v1, lattice_target=False)
+        self.frame_cache_video2.request_committed.assert_called_once_with(expected_v2, lattice_target=False)
+        self.assertEqual(len(self.callbacks), 1)
+
+    def test_play_from_stopped_delivers_once_then_tick_skips_redundant_fetch(self) -> None:
+        controller = self._controller()
+        controller.play()
+        self.assertEqual(self.frame_cache_video1.request_committed.call_count, 1)
+        self.assertEqual(len(self.callbacks), 1)
+
+        v1_pts = self.timeline_controller.get_resolved_pts_ticks_video1()
+        v2_pts = self.timeline_controller.get_resolved_pts_ticks_video2()
+        controller._last_result_video1 = self._result(v1_pts, next_pts=v1_pts + 10_000)
+        controller._last_result_video2 = self._result(v2_pts, next_pts=v2_pts + 10_000)
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
+        self.callbacks.clear()
+
+        period_s = master_ticks_to_seconds(seconds_to_master_ticks(1.0 / self.metadata_30fps.fps))
+        controller.tick(period_s)
+
+        self.frame_cache_video1.request_committed.assert_not_called()
+        self.frame_cache_video2.request_committed.assert_not_called()
+        self.assertEqual(len(self.callbacks), 0)
+
+    def test_resume_from_paused_does_not_redeliver(self) -> None:
+        controller = self._controller()
+        controller.play()
+        controller.pause()
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
+        self.callbacks.clear()
+
+        controller.play()
+
+        self.frame_cache_video1.request_committed.assert_not_called()
+        self.frame_cache_video2.request_committed.assert_not_called()
+        self.assertEqual(len(self.callbacks), 0)
+
+    def test_stop_resets_timeline_delivers_at_start_without_cache_invalidate(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(3.0)
+        self.frame_cache_video1.invalidate = MagicMock()
+        self.frame_cache_video2.invalidate = MagicMock()
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
+        self.frame_cache_video1.cancel_prefetch.reset_mock()
+        self.frame_cache_video2.cancel_prefetch.reset_mock()
+
+        controller.stop()
+
+        self.assertEqual(self.timeline_controller.current_position, 0.0)
+        self.assertEqual(controller.state, PlaybackState.STOPPED)
+        self.frame_cache_video1.cancel_prefetch.assert_called_once()
+        self.frame_cache_video2.cancel_prefetch.assert_called_once()
+        self.frame_cache_video1.invalidate.assert_not_called()
+        self.frame_cache_video2.invalidate.assert_not_called()
+        start_v1, start_v2 = self.timeline_controller.get_target_pts_ticks()
+        self.frame_cache_video1.request_committed.assert_called_once_with(start_v1, lattice_target=False)
+        self.frame_cache_video2.request_committed.assert_called_once_with(start_v2, lattice_target=False)
+
+    def test_paused_sync_offset_change_refreshes_via_paired_delivery(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(2.0)
+        controller.play()
+        controller.pause()
+        v1_before = self.timeline_controller.get_resolved_pts_ticks_video1()
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
+        self.callbacks.clear()
+
+        self.timeline_controller.increment_sync_offset()
+        controller.refresh_on_sync_offset_change()
+
+        self.assertEqual(self.timeline_controller.get_resolved_pts_ticks_video1(), v1_before)
+        expected_v1, expected_v2 = self.timeline_controller.get_target_pts_ticks()
+        self.frame_cache_video1.request_committed.assert_called_once_with(expected_v1, lattice_target=False)
+        self.frame_cache_video2.request_committed.assert_called_once_with(expected_v2, lattice_target=False)
+        self.assertNotEqual(expected_v1, expected_v2)
+        self.assertEqual(len(self.callbacks), 1)
+
+    def test_sync_offset_change_while_playing_does_not_refresh(self) -> None:
+        controller = self._controller()
+        controller.play()
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
+
+        self.timeline_controller.increment_sync_offset()
+        controller.refresh_on_sync_offset_change()
+
+        self.frame_cache_video1.request_committed.assert_not_called()
+        self.frame_cache_video2.request_committed.assert_not_called()
+
+    def test_tick_skips_fetch_and_callback_when_neither_stream_crosses_lattice(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(1.0)
+        v1_pts = self.timeline_controller.get_resolved_pts_ticks_video1()
+        v2_pts = self.timeline_controller.get_resolved_pts_ticks_video2()
+        controller.state = PlaybackState.PLAYING
+        controller._last_result_video1 = self._result(v1_pts, next_pts=v1_pts + 10_000)
+        controller._last_result_video2 = self._result(v2_pts, next_pts=v2_pts + 10_000)
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
+        self.callbacks.clear()
+
+        period_s = master_ticks_to_seconds(seconds_to_master_ticks(1.0 / self.metadata_30fps.fps))
+        controller.tick(period_s)
+
+        self.frame_cache_video1.request_committed.assert_not_called()
+        self.frame_cache_video2.request_committed.assert_not_called()
+        self.assertEqual(len(self.callbacks), 0)
+
+    def test_tick_fetches_only_streams_that_cross_lattice_unlike_fps(self) -> None:
+        """Unlike-fps play: one stream may repeat last package while the other fetches (single paired callback)."""
+        controller = self._controller()
+        self.timeline_controller.set_position(1.0)
+        v1_pts = self.timeline_controller.get_resolved_pts_ticks_video1()
+        v2_pts = self.timeline_controller.get_resolved_pts_ticks_video2()
+        v1_step = nominal_frame_period_pts_ticks(self.metadata_30fps)
+        controller.state = PlaybackState.PLAYING
+        controller._last_result_video1 = self._result(v1_pts, next_pts=v1_pts + 10 * v1_step)
+        # Same master **T** advance moves both streams by the same PTS delta when time_base matches;
+        # set V2's next neighbour just below the post-tick target so only V2 crosses the lattice.
+        period_s = master_ticks_to_seconds(seconds_to_master_ticks(1.0 / self.metadata_30fps.fps))
+        v2_target_after_tick = presentation_pts_ticks_from_seconds(
+            self.timeline_controller.get_resolved_time_video2() + period_s,
+            self.metadata_24fps,
+        )
+        controller._last_result_video2 = self._result(v2_pts, next_pts=v2_target_after_tick - 1)
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
+        self.callbacks.clear()
+
+        controller.tick(period_s)
+
+        self.frame_cache_video1.request_committed.assert_not_called()
+        self.frame_cache_video2.request_committed.assert_called_once()
+        self.assertEqual(len(self.callbacks), 1)
+        callback_v1, callback_v2, *_ = self.callbacks[0]
+        self.assertEqual(callback_v1.presentation_key, v1_pts)
+        self.assertGreater(callback_v2.presentation_key, v2_pts)
+
+    def test_tick_requests_stream_when_target_passes_last_key_without_next_neighbour(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(1.0)
+        v1_pts = self.timeline_controller.get_resolved_pts_ticks_video1()
+        controller.state = PlaybackState.PLAYING
+        controller._last_result_video1 = self._result(v1_pts, next_pts=None)
+        controller._last_result_video2 = self._result(
+            self.timeline_controller.get_resolved_pts_ticks_video2(), next_pts=None
+        )
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.callbacks.clear()
+
+        period_s = master_ticks_to_seconds(seconds_to_master_ticks(1.0 / self.metadata_30fps.fps))
+        controller.tick(period_s)
+
+        self.frame_cache_video1.request_committed.assert_called_once()
+
+    def test_deliver_current_preview_is_seek_class_keyframes_only(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(1.5)
+        expected_v1, expected_v2 = self.timeline_controller.get_target_pts_ticks()
+
+        controller.deliver_current(DeliveryMode.PREVIEW)
+
+        self.frame_cache_video1.request_preview.assert_called_once_with(expected_v1)
+        self.frame_cache_video2.request_preview.assert_called_once_with(expected_v2)
+        self.frame_cache_video1.request_committed.assert_not_called()
+        self.assertEqual(len(self.callbacks), 1)
+
+    def test_frame_step_submits_prefetch_after_delivery(self) -> None:
+        controller = self._controller()
+        controller.play()
+        controller.pause()
+        self.frame_cache_video1.start_background_prefetch.reset_mock()
+        self.frame_cache_video2.start_background_prefetch.reset_mock()
+
+        controller.frame_step_forward()
+
+        self.frame_cache_video1.start_background_prefetch.assert_called_once()
+        self.frame_cache_video2.start_background_prefetch.assert_called_once()
+
+    def test_paired_callback_includes_per_pane_presentation_keys(self) -> None:
+        """Panes can no-op paint when presentation_key matches the on-screen picture."""
+        controller = self._controller()
+        controller.deliver_current()
+        r1, r2, _, ord1, _, ord2 = self.callbacks[0]
+        self.assertGreaterEqual(r1.presentation_key, 0)
+        self.assertGreaterEqual(r2.presentation_key, 0)
+        self.assertEqual(ord1, r1.presentation_ordinal)
+        self.assertEqual(ord2, r2.presentation_ordinal)
