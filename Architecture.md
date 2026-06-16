@@ -784,7 +784,7 @@ Automated suites set `RUN_GUI_INTEGRATION=1` to enable GUI integration tests. I/
 - **Committed (release, play, step, seek):** last cached PTS ≤ target; **`fill_kds`** on scrub **release** fills the full KDS at the target
 - background **`prefetch_ranges`** only when strategy is not `None` (forward default after release; backward after reverse navigation)
 - minimum retention: KDS under playhead + keys in active prefill ranges; capacity floor **≥ 1.5×** (target **2×**) largest GOP picture count per stream
-- LRU eviction with protected set biased toward current position and active ranges
+- LRU eviction; protected keys come from the **current** prefill strategy only (L2 biases strategy toward playhead; L3 cache is unbiased)
 - memory bounds; UI-first preemption at decode boundaries
 - request cancellation when navigation changes
 
@@ -792,7 +792,7 @@ Automated suites set `RUN_GUI_INTEGRATION=1` to enable GUI integration tests. I/
 
 | Operation | Cache pictures | Background prefetch |
 |-----------|----------------|---------------------|
-| Stop, seek, step, prefill strategy change | **Retained** (LRU may evict unprotected keys) | `cancel_prefetch()` stops fill; strategy changes **protected** keys |
+| Stop, seek, step, prefill strategy change | **Retained** (LRU may evict unprotected keys) | `cancel_prefetch()` stops fill; each new strategy **replaces** protected keys |
 | Load/replace video in pane, Close Videos | **`invalidate()`** full clear | Decoder teardown / `prepare_for_decoder_close` |
 
 Navigation does **not** call `invalidate()`. Stop refresh at **T** = 0 may be a cache hit.
@@ -813,8 +813,10 @@ Navigation does **not** call `invalidate()`. Stop refresh at **T** = 0 may be a 
   5. Return `FrameResult`
 - **Prefetch path (background thread):**
   1. `prefetch_ranges(strategy, decoder)` reads `strategy.prefill_ranges()` → list of `(start_pts, end_pts)` + direction
-  2. For each range (lowest priority after pending UI requests), call decoder range coverage
-  3. Insert all pictures; update protected key set for eviction
+  2. **Replace** the protected key set with cached keys inside the strategy's ranges (no accumulation across bursts)
+  3. For each range in priority order: skip single-PTS ranges already resident; decode uncached ranges; admit only when eviction can free **unprotected** keys
+  4. Stop the burst when the next uncached range would require evicting a protected key (strategy takes precedence over LRU)
+  5. **L2** chooses strategies biased toward the playhead; **L3** cache is unbiased — it executes the current strategy's protected set only
 - **Seeking:** `deliver_at_targets` issues both `request_*` calls; **paired paint** when both results are ready.
 - **Playback / step:** per-stream `request_*`; **paint each pane** when that stream’s result is ready — do not block one pane on the other.
 - Background prefetch may proceed per stream after the relevant paint.

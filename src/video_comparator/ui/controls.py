@@ -37,8 +37,9 @@ class TimelineSlider:
             parent: Parent wx.Window widget
             timeline_controller: TimelineController for position management
             on_position_changed: Optional callback invoked when user changes position (e.g. to request frames)
-            get_committed_frame_v1: Optional committed frame index for video 1 (pane overlay)
-            get_committed_frame_v2: Optional committed frame index for video 2 (pane overlay)
+            get_committed_frame_v1: Optional UI chrome — committed frame label for video 1 pane
+                (not scheduling; BP8 wires ``presentation_ordinal`` from delivery package)
+            get_committed_frame_v2: Optional UI chrome — committed frame label for video 2 pane
         """
         self.parent: wx.Window = parent
         self.timeline_controller: TimelineController = timeline_controller

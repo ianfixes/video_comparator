@@ -7,7 +7,6 @@ from video_comparator.media.video_metadata import VideoMetadata
 from video_comparator.sync.timeline_controller import InvalidPositionError, TimelineController
 
 
-@unittest.skip("requires-BP5")
 class TestTimelineController(unittest.TestCase):
     """Position, navigable range, and sync-offset (Δ) behavior at the UI boundary.
 

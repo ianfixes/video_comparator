@@ -34,6 +34,7 @@ from video_comparator.common.shell import get_env_bool, vd_debug_print
 from video_comparator.common.types import FrameRequestStatus
 from video_comparator.decode.video_decoder import DecodedPicture, DecodeError, SeekError, VideoDecoder
 from video_comparator.media.video_metadata import VideoMetadata
+from video_comparator.sync.presentation_ticks import PtsRange
 
 # Retention floor multipliers over the largest observed GOP (picture count) per stream
 # (Architecture L3 *Memory / retention*: at least 1.5x, target 2x).
@@ -256,27 +257,27 @@ class FrameCache:
     def prefetch_ranges(self, strategy: PrefillStrategy, decoder: VideoDecoder) -> None:
         """Background fill of a strategy's bounded PTS ranges via the decoder's KDS coverage.
 
-        Fills ranges in priority order, stopping on cancellation or when the cache is full.
-        Keys filled here are protected from eviction while the strategy is active. Honors a
-        cancellation already signalled by ``cancel_prefetch``; ``start_background_prefetch`` clears
-        the flag before launching a fresh burst.
+        Fills ranges in priority order, stopping on cancellation or when the next uncached
+        range cannot be admitted without evicting strategy-protected keys. Each burst
+        **replaces** the protected key set with cached keys falling inside the strategy's
+        ranges (strategy takes precedence over LRU; keys outside the strategy are evictable).
+        Honors a cancellation already signalled by ``cancel_prefetch``; ``start_background_prefetch``
+        clears the flag before launching a fresh burst.
         """
         ranges = strategy.prefill_ranges()
-        protected: List[int] = []
+        self._rebuild_strategy_protected_keys(ranges)
         for pts_range in ranges:
             if self._cancellation_event.is_set():
                 break
-            if self.cache_size() >= self.max_memory_bytes:
-                break
+            if self._pts_range_fully_cached(pts_range):
+                continue
             try:
                 with self._decoder_lock:
                     pictures = decoder.cover_pts_range(pts_range.start_pts, pts_range.end_pts)
             except (SeekError, DecodeError):
                 break
-            self._insert_kds_pictures(pictures, single_kds=False)
-            protected.extend(picture.presentation_key for picture in pictures)
-        if protected:
-            self._add_protected_keys(protected)
+            if not self._insert_prefetch_pictures(pictures, ranges):
+                break
 
     def start_background_prefetch(self, strategy: PrefillStrategy, decoder: VideoDecoder) -> None:
         """Submit a prefetch strategy for background fill on a worker thread.
@@ -395,12 +396,59 @@ class FrameCache:
             self._protected_presentation_keys = keys
             self._protected_presentation_keys_set = set(keys)
 
-    def _add_protected_keys(self, keys: List[int]) -> None:
+    @staticmethod
+    def _presentation_key_in_ranges(presentation_key: int, ranges: List[PtsRange]) -> bool:
+        return any(pts_range.start_pts <= presentation_key <= pts_range.end_pts for pts_range in ranges)
+
+    def _pts_range_fully_cached(self, pts_range: PtsRange) -> bool:
+        """True when a single-picture range is already resident (skip redundant decode)."""
+        if pts_range.start_pts != pts_range.end_pts:
+            return False
+        return self.has_presentation_key(pts_range.start_pts)
+
+    def _rebuild_strategy_protected_keys(self, ranges: List[PtsRange]) -> None:
+        """Replace protected keys with cached PTS keys inside the active strategy ranges."""
         with self._lock:
-            for key in keys:
-                if key not in self._protected_presentation_keys_set:
-                    self._protected_presentation_keys.append(key)
-                    self._protected_presentation_keys_set.add(key)
+            keys = sorted(key for key in self._cache if self._presentation_key_in_ranges(key, ranges))
+            self._protected_presentation_keys = keys
+            self._protected_presentation_keys_set = set(keys)
+
+    def _can_admit_bytes_without_evicting_protected(self, nbytes: int) -> bool:
+        """True when ``nbytes`` can be stored by evicting only unprotected entries."""
+        with self._lock:
+            available = self.max_memory_bytes - self._current_memory_bytes
+            if available >= nbytes:
+                return True
+            shortfall = nbytes - available
+            freed = 0
+            for presentation_key in self._access_order:
+                if self._is_presentation_key_protected(presentation_key):
+                    continue
+                freed += self._frame_sizes.get(presentation_key, 0)
+                if freed >= shortfall:
+                    return True
+            return False
+
+    def _insert_prefetch_pictures(self, pictures: List[DecodedPicture], ranges: List[PtsRange]) -> bool:
+        """Insert prefetch pictures; return False when admission would evict protected keys."""
+        for picture in pictures:
+            frame = picture.frame
+            nbytes = self._calculate_frame_memory(frame)
+            if not self._can_admit_bytes_without_evicting_protected(nbytes):
+                return False
+            self.put(
+                picture.presentation_key,
+                frame,
+                presentation_time_seconds=picture.presentation_time_seconds,
+            )
+        self._insert_kds_pictures_track_gop(pictures)
+        self._rebuild_strategy_protected_keys(ranges)
+        return True
+
+    def _insert_kds_pictures_track_gop(self, pictures: List[DecodedPicture]) -> None:
+        """Update largest GOP size from a multi-picture insert without re-inserting frames."""
+        if pictures:
+            self._largest_gop_pictures = max(self._largest_gop_pictures, len(pictures))
 
     def capacity_floor_frames(self) -> int:
         """Minimum pictures the cache should retain per stream (>= 1.5x largest observed GOP)."""

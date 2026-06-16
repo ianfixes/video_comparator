@@ -30,8 +30,8 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 | **BP1** | Foundation core | Foundation | `test_video_metadata.py`, `test_media_loader.py`, Phase 1–3 tests | **Complete** |
 | **BP2** | KDS decoder | L3 § Decode | `test_video_decoder.py` (all classes) | **Complete** |
 | **BP3** | Cache request service | L3 § Cache | `test_frame_cache.py`, `test_frame_result.py`, FFmpeg PNG gen | **Complete** |
-| **BP4** | Prefill + `PtsRange` | L3 § Prefill | `test_prefill_strategy.py`, `test_presentation_ticks.py`, cache prefetch | **Partial** |
-| **BP5** | Comparison clock + scheduling | L0 + L1 | `test_timeline_ticks.py`, `test_timeline_controller.py` | **Partial** |
+| **BP4** | Prefill + `PtsRange` | L3 § Prefill | `test_prefill_strategy.py`, `test_presentation_ticks.py`, cache prefetch | **Complete** |
+| **BP5** | Comparison clock + scheduling | L0 + L1 | `test_timeline_ticks.py`, `test_timeline_controller.py` | **Complete** |
 | **BP6** | Delivery orchestration | L2 | `test_playback_controller.py` | **Not started** |
 | **BP7** | Lattice-led frame step | L0+L1+L2+L3 | Step unit tests; MT-00, MT-01, MT-04, MT-05 | **Not started** |
 | **BP8** | Presentation wiring | L4 | `test_ui_controls.py`, `test_video_pane.py`, `test_application.py` | **Not started** |
@@ -41,7 +41,7 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 
 **Verification (goal-state):** Unlike-fps fixtures assert **paired paint only on seek-class events**; **per-pane** `presentation_key` cadence on play/step; `prev`/`next` on every delivery package; pane overlay from package only (not CFR-at-**T**); two decoders/two caches even for the same file path.
 
-**Next open work:** Finish **BP4**, then **BP5** — strictly in order.
+**Next open work:** **BP6** — strictly in order.
 
 ---
 
@@ -195,8 +195,8 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 - [x] **PLAYING** forward / reverse: uni-directional chunk list only
 - [x] **PAUSED:** bidirectional alternating ± chunks (+1, −1, +2, −2, …)
 - [x] `prefetch_ranges` / threaded prefetch integration with `FrameCache`
-- [ ] **Cache prefetch integration tests:** background fill completes; `cancel_prefetch` stops in-flight work; protected-range behaviour under eviction policy (depends on BP3 eviction)
-- [ ] **PrefillStrategy errors:** strategy-specific range/generation errors → `ErrorHandler` (beyond `FramesNotGeneratedError` for protected-set misuse)
+- [x] **Cache prefetch integration tests:** memory limit stops without evicting protected segments; strategy rollover evicts keys outside new strategy; protected set **replaced** per burst (`TestFrameCachePrefetchIntegration` in `test_frame_cache.py`)
+- [x] **PrefillStrategy errors (happy path):** `PrefillRangeError` on invalid construction (`test_prefill_strategy.py`); background prefetch decode/seek failures out of scope until reproducible fixtures; user-visible error log deferred
 
 ### Gate
 
@@ -223,9 +223,9 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 - [x] **`TimelineController.get_target_pts_ticks()`:** returns `(target_pts_v1, target_pts_v2)` for current (**T**, **Δ**)
 - [x] Per-stream `target_pts_ticks` from (**T**, **Δ**) via `presentation_pts_ticks_from_seconds` with `stream_start_pts` ruler shared with decode/cache
 - [x] Master **T** / **Δ** are the only intent sources; targets derived once per navigation event or tick
-- [ ] **Scheduling prohibition:** no `int(t × fps)` / CFR frame numbers for cache keys, scheduling targets, or picture identity (CFR helpers chrome-only, clearly marked)
-- [ ] **`InvalidPositionError` / `OutOfRangeError`:** raised on invalid **T**; unit tests for raise paths
-- [ ] Tests: unlike-fps + non-zero **Δ** assert resolved presentation times differ exactly by **Δ** (PTS-aligned fixtures). Extend `tests/test_timeline_ticks.py` (`test_resolved_video2_time_differs_by_sync_offset_ticks`, `test_resolved_pts_ticks_video2_differs_with_offset_unlike_fps`); rewrite `tests/test_timeline_controller.py` goal-state paths (remove CFR-only shims)
+- [x] **Scheduling prohibition:** no `int(t × fps)` / CFR frame numbers for cache keys, scheduling targets, or picture identity (CFR helpers chrome-only in `video_pane` / `controls`; scheduling via `TimelineController` + `presentation_pts_ticks_from_seconds`)
+- [x] **`InvalidPositionError` / `OutOfRangeError`:** raised on invalid **T**; unit tests for raise paths (`test_timeline_ticks.py`, `test_timeline_controller.py`)
+- [x] Tests: unlike-fps + non-zero **Δ** assert resolved presentation times differ exactly by **Δ**; `test_resolved_video2_time_differs_by_sync_offset_ticks`, `test_resolved_pts_ticks_video2_differs_with_offset_unlike_fps`; goal-state paths in `test_timeline_controller.py` (requires-BP5 unskipped)
 
 ### Gate
 

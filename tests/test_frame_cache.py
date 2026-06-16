@@ -4,14 +4,26 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import MagicMock
 
 import numpy as np
 
 from video_comparator.cache.frame_cache import CacheCapacityError, FrameCache, InvalidPresentationKeyError
-from video_comparator.cache.prefill_strategy import PowerOfTwoPrefillStrategy, PrefillMode
+from video_comparator.cache.prefill_strategy import PowerOfTwoPrefillStrategy, PrefillMode, PrefillStrategy
 from video_comparator.common.types import FrameRequestStatus
 from video_comparator.decode.video_decoder import DecodedPicture, VideoDecoder
+from video_comparator.sync.presentation_ticks import PtsRange
+
+
+class _SegmentListStrategy(PrefillStrategy):
+    """Test strategy: one single-PTS range per segment id (inclusive ordering)."""
+
+    def __init__(self, segment_ids: list[int]) -> None:
+        self._segment_ids = segment_ids
+
+    def prefill_ranges(self) -> list[PtsRange]:
+        return [PtsRange(segment_id, segment_id) for segment_id in self._segment_ids]
 
 
 class TestFrameCache(unittest.TestCase):
@@ -374,6 +386,115 @@ class TestFrameCacheKDSRequests(unittest.TestCase):
 
         self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
         self.assertEqual(result.presentation_key, 1)
+
+
+class TestFrameCachePrefetchIntegration(unittest.TestCase):
+    """BP4 prefetch: memory limit, strategy rollover, protected-key replacement."""
+
+    _FRAME_SHAPE = (250, 250, 3)
+
+    @classmethod
+    def _frame(cls, fill: int) -> np.ndarray:
+        return np.full(cls._FRAME_SHAPE, fill, dtype=np.uint8)
+
+    @classmethod
+    def _picture(cls, segment_id: int) -> DecodedPicture:
+        return DecodedPicture(
+            presentation_key=segment_id,
+            frame=cls._frame(segment_id),
+            presentation_time_seconds=segment_id * 0.001,
+        )
+
+    @classmethod
+    def _cache_for_n_frames(cls, n: int) -> FrameCache:
+        """Cache sized so exactly ``n`` test frames fit under the memory cap."""
+        frame_bytes = cls._frame(0).nbytes
+        max_memory_mb = max(1, (n * frame_bytes + 1023) // 1024 // 1024 + 1)
+        cache = FrameCache(max_memory_mb=max_memory_mb)
+        # Tighten to exact capacity after init (tests only).
+        cache.max_memory_bytes = n * frame_bytes
+        return cache
+
+    def _segment_decoder(self) -> MagicMock:
+        decoder = MagicMock(spec=VideoDecoder)
+        decoder.metadata = MagicMock(total_frames=100, time_base=0.001, stream_start_pts=0, fps=30.0, duration=10.0)
+        decoder.cover_pts_range.side_effect = lambda start, end: [self._picture(start)]
+        return decoder
+
+    def test_prefetch_stops_at_memory_limit_without_evicting_protected_segments(self) -> None:
+        """Strategy segments 1–7 with room for five: fill 1–5, stop before evicting protected keys."""
+        cache = self._cache_for_n_frames(5)
+        decoder = self._segment_decoder()
+        strategy = _SegmentListStrategy([1, 2, 3, 4, 5, 6, 7])
+
+        cache.prefetch_ranges(strategy, decoder)
+
+        for segment_id in (1, 2, 3, 4, 5):
+            self.assertTrue(cache.has_presentation_key(segment_id))
+        for segment_id in (6, 7):
+            self.assertFalse(cache.has_presentation_key(segment_id))
+        self.assertEqual(decoder.cover_pts_range.call_count, 6)
+
+    def test_strategy_rollover_evicts_segments_outside_new_strategy(self) -> None:
+        """Segments 2–5 cache-hit; segment 6 admits by evicting unprotected segment 1."""
+        cache = self._cache_for_n_frames(5)
+        decoder = self._segment_decoder()
+        cache.prefetch_ranges(_SegmentListStrategy([1, 2, 3, 4, 5, 6, 7]), decoder)
+        decoder.cover_pts_range.reset_mock()
+
+        cache.prefetch_ranges(_SegmentListStrategy([2, 3, 4, 5, 6, 7, 8]), decoder)
+
+        for segment_id in (2, 3, 4, 5, 6):
+            self.assertTrue(cache.has_presentation_key(segment_id))
+        self.assertFalse(cache.has_presentation_key(1))
+        self.assertFalse(cache.has_presentation_key(7))
+        self.assertFalse(cache.has_presentation_key(8))
+        self.assertEqual(
+            decoder.cover_pts_range.call_args_list,
+            [mock.call(6, 6), mock.call(7, 7)],
+        )
+
+    def test_strategy_update_replaces_protected_keys_without_accumulating(self) -> None:
+        """A new strategy overwrites the protected set; keys outside it become evictable."""
+        cache = self._cache_for_n_frames(3)
+        decoder = self._segment_decoder()
+        cache.prefetch_ranges(_SegmentListStrategy([1, 2, 3]), decoder)
+        self.assertEqual(set(cache._protected_presentation_keys_set), {1, 2, 3})
+
+        cache.prefetch_ranges(_SegmentListStrategy([11, 12, 13]), decoder)
+
+        self.assertEqual(set(cache._protected_presentation_keys_set), {11, 12, 13})
+        for segment_id in (1, 2, 3):
+            self.assertFalse(cache.has_presentation_key(segment_id))
+
+    def test_prefetch_reverse_near_stream_start_clamps_ranges(self) -> None:
+        """Reverse prefill near PTS 0 clamps ranges and still inserts segment 0."""
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._segment_decoder()
+        strategy = PowerOfTwoPrefillStrategy(anchor_pts=2, nominal_frame_period_pts=1, mode=PrefillMode.REVERSE)
+
+        cache.prefetch_ranges(strategy, decoder)
+
+        self.assertTrue(cache.has_presentation_key(0))
+        self.assertTrue(cache.has_presentation_key(1))
+        for call in decoder.cover_pts_range.call_args_list:
+            start, end = call.args
+            self.assertGreaterEqual(start, 0)
+            self.assertGreaterEqual(end, 0)
+
+    def test_background_prefetch_completes_when_memory_allows(self) -> None:
+        """Worker-thread prefetch fills every strategy segment when under the memory cap."""
+        cache = FrameCache(max_memory_mb=10)
+        decoder = self._segment_decoder()
+        cache.start_background_prefetch(_SegmentListStrategy([10, 11, 12]), decoder)
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            if all(cache.has_presentation_key(segment_id) for segment_id in (10, 11, 12)):
+                break
+            time.sleep(0.01)
+        cache.cancel_prefetch()
+        for segment_id in (10, 11, 12):
+            self.assertTrue(cache.has_presentation_key(segment_id))
 
 
 _NORMATIVE_SAMPLES = (

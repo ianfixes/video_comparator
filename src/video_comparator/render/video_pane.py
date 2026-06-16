@@ -629,17 +629,21 @@ class VideoPane(wx.Panel):
         self.Refresh()
 
     def get_committed_frame_index(self) -> Optional[int]:
-        """Committed overlay frame index for the picture on screen, or None if unknown."""
+        """UI chrome only: overlay frame label — not used for scheduling or cache keys.
+
+        Authoritative picture identity is ``presentation_key`` / ``presentation_ordinal`` on the
+        delivery package (BP8 will wire overlay from package; this shim is interim).
+        """
         if self.metadata is None or self.current_frame is None:
             return None
         return self.current_frame_index
 
     def set_playback_info(self, time: float, frame_index: int) -> None:
-        """Set current playback time and frame index for overlay display.
+        """Set overlay time and frame label for display (UI chrome only — not scheduling).
 
         Args:
-            time: Current playback time in seconds
-            frame_index: Current frame index
+            time: Current playback time in seconds (from delivery package)
+            frame_index: Overlay frame label (``presentation_ordinal`` from package, not CFR index)
         """
         self.current_time = time
         self.current_frame_index = frame_index
