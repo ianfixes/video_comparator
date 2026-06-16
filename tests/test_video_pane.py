@@ -35,7 +35,6 @@ def create_video_pane(parent, calculator, metadata=None):
         yield pane
 
 
-@unittest.skip("requires-BP8")
 class TestVideoPane(unittest.TestCase):
     """Test cases for VideoPane class."""
 
@@ -739,6 +738,14 @@ class TestVideoPane(unittest.TestCase):
         self.assertTrue(any("test_video.mp4" in line for line in lines))
         self.assertTrue(any("Time: 2.500s / Frame: 75" in line for line in lines))
         self.assertTrue(any(line.startswith("Zoom:") for line in lines))
+
+    def test_pane_overlay_uses_per_stream_committed_time_not_other_pane(self) -> None:
+        """Each pane's Time line is independent (video 2 at **T + Δ**, not video 1 **T**)."""
+        self.pane.set_playback_info(1.167, 28)
+        time_line = next(line for line in self.pane.get_overlay_lines() if line.startswith("Time:"))
+        self.assertIn("1.167s", time_line)
+        self.assertIn("Frame: 28", time_line)
+        self.assertNotIn("Time: 1.000s", time_line)
 
     def test_reset_zoom_pan(self) -> None:
         """Test reset_zoom_pan method."""

@@ -13,7 +13,6 @@ from video_comparator.ui.controls import ControlPanel
 from video_comparator.ui.layout_manager import LayoutManager
 
 
-@unittest.skip("requires-BP8")
 class TestMainFrame(unittest.TestCase):
     """Test cases for MainFrame class."""
 

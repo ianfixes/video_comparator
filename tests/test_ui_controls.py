@@ -18,7 +18,6 @@ from video_comparator.sync.timeline_controller import TimelineController
 from video_comparator.ui.controls import ControlPanel, SyncControls, TimelineSlider, ZoomControls
 
 
-@unittest.skip("requires-BP8")
 class TestTimelineSlider(unittest.TestCase):
     """Test cases for TimelineSlider class."""
 
@@ -70,7 +69,7 @@ class TestTimelineSlider(unittest.TestCase):
             self.assertEqual(call_args[1]["maxValue"], 10000)
             self.assertEqual(call_args[1]["value"], 0)
             mock_static_text_class.assert_called_once()
-            mock_slider.Bind.assert_called_once()
+            self.assertGreaterEqual(mock_slider.Bind.call_count, 3)
 
     def test_slider_range_calculation_from_video_metadata(self) -> None:
         """Test slider range calculation from video metadata."""
@@ -130,7 +129,7 @@ class TestTimelineSlider(unittest.TestCase):
             slider = TimelineSlider(self.parent, self.timeline_controller)
 
             mock_event = MagicMock()
-            slider._on_slider_change(mock_event)
+            slider._on_thumb_release(mock_event)
 
             self.assertEqual(self.timeline_controller.current_position, 5.0)
             mock_static_text.SetLabel.assert_called()
@@ -147,12 +146,7 @@ class TestTimelineSlider(unittest.TestCase):
             mock_static_text = MagicMock()
             mock_static_text_class.return_value = mock_static_text
 
-            slider = TimelineSlider(
-                self.parent,
-                self.timeline_controller,
-                get_committed_frame_v1=lambda: 42,
-                get_committed_frame_v2=lambda: 7,
-            )
+            slider = TimelineSlider(self.parent, self.timeline_controller)
 
             self.timeline_controller.set_position(2.5)
             slider._update_position_display()
@@ -160,10 +154,10 @@ class TestTimelineSlider(unittest.TestCase):
             mock_static_text.SetLabel.assert_called()
             call_args = mock_static_text.SetLabel.call_args[0][0]
             self.assertIn("00:00:02", call_args)
-            self.assertIn("Frame 42 (V1), 7 (V2)", call_args)
+            self.assertNotIn("Frame", call_args)
 
-    def test_timeline_label_frame_portion_from_panes(self) -> None:
-        """Label frame ordinals come from committed pane getters, not CFR-at-T."""
+    def test_timeline_label_seconds_only_intent_t(self) -> None:
+        """Control-panel position label shows intent **T** in seconds only (no frame ordinals)."""
         with patch("video_comparator.ui.controls.wx.Slider") as mock_slider_class, patch(
             "video_comparator.ui.controls.wx.StaticText"
         ) as mock_static_text_class:
@@ -174,21 +168,16 @@ class TestTimelineSlider(unittest.TestCase):
             mock_static_text = MagicMock()
             mock_static_text_class.return_value = mock_static_text
 
-            slider = TimelineSlider(
-                self.parent,
-                self.timeline_controller,
-                get_committed_frame_v1=lambda: 1,
-                get_committed_frame_v2=lambda: 1,
-            )
+            slider = TimelineSlider(self.parent, self.timeline_controller)
             self.timeline_controller.set_position(0.033)
             slider._update_position_display()
 
             label = mock_static_text.SetLabel.call_args[0][0]
-            self.assertIn("Frame 1 (V1), 1 (V2)", label)
             self.assertIn("00:00:00.033", label)
+            self.assertNotIn("Frame", label)
 
-    def test_timeline_label_shows_question_mark_without_pane_getters(self) -> None:
-        """Without pane wiring, frame portion is unknown."""
+    def test_timeline_label_no_frame_ordinals_at_default(self) -> None:
+        """Default label is time-only."""
         with patch("video_comparator.ui.controls.wx.Slider") as mock_slider_class, patch(
             "video_comparator.ui.controls.wx.StaticText"
         ) as mock_static_text_class:
@@ -203,7 +192,8 @@ class TestTimelineSlider(unittest.TestCase):
             slider._update_position_display()
 
             label = mock_static_text.SetLabel.call_args[0][0]
-            self.assertIn("Frame ? (V1), ? (V2)", label)
+            self.assertIn("00:00:00.000", label)
+            self.assertNotIn("Frame", label)
 
     def test_slider_with_videos_of_different_durations(self) -> None:
         """Test slider with videos of different durations."""
@@ -304,7 +294,7 @@ class TestTimelineSlider(unittest.TestCase):
 
             slider._updating_from_controller = True
             mock_event = MagicMock()
-            slider._on_slider_change(mock_event)
+            slider._on_thumb_track(mock_event)
 
             self.assertEqual(self.timeline_controller.current_position, initial_position)
 
@@ -338,8 +328,8 @@ class TestTimelineSlider(unittest.TestCase):
 
             self.assertEqual(slider.get_position_label(), mock_static_text)
 
-    def test_position_display_format_includes_time_and_frames(self) -> None:
-        """Test position display format includes time and frames."""
+    def test_position_display_seconds_only_format(self) -> None:
+        """Test position display format is intent **T** seconds only."""
         with patch("video_comparator.ui.controls.wx.Slider") as mock_slider_class, patch(
             "video_comparator.ui.controls.wx.StaticText"
         ) as mock_static_text_class:
@@ -357,12 +347,76 @@ class TestTimelineSlider(unittest.TestCase):
 
             call_args = mock_static_text.SetLabel.call_args[0][0]
             self.assertIn(":", call_args)
-            self.assertIn("Frame", call_args)
-            self.assertIn("V1", call_args)
-            self.assertIn("V2", call_args)
+            self.assertIn("00:00:01", call_args)
+            self.assertNotIn("Frame", call_args)
+
+    def test_scrub_drag_invokes_preview_callback_not_release(self) -> None:
+        """Thumb drag fires scrub-drag callback only."""
+        drag = MagicMock()
+        release = MagicMock()
+        with patch("video_comparator.ui.controls.wx.Slider") as mock_slider_class, patch(
+            "video_comparator.ui.controls.wx.StaticText"
+        ):
+            mock_slider = MagicMock()
+            mock_slider.GetMax.return_value = 10000
+            mock_slider.GetValue.return_value = 3000
+            mock_slider_class.return_value = mock_slider
+
+            slider = TimelineSlider(
+                self.parent,
+                self.timeline_controller,
+                on_scrub_drag=drag,
+                on_scrub_release=release,
+            )
+            slider._on_thumb_track(MagicMock())
+
+            drag.assert_called_once()
+            release.assert_not_called()
+
+    def test_scrub_release_invokes_committed_callback(self) -> None:
+        """Thumb release fires scrub-release callback."""
+        release = MagicMock()
+        with patch("video_comparator.ui.controls.wx.Slider") as mock_slider_class, patch(
+            "video_comparator.ui.controls.wx.StaticText"
+        ):
+            mock_slider = MagicMock()
+            mock_slider.GetMax.return_value = 10000
+            mock_slider.GetValue.return_value = 3000
+            mock_slider_class.return_value = mock_slider
+
+            slider = TimelineSlider(
+                self.parent,
+                self.timeline_controller,
+                on_scrub_release=release,
+            )
+            slider._on_thumb_release(MagicMock())
+
+            release.assert_called_once()
+
+    def test_click_jump_without_drag_invokes_release_only(self) -> None:
+        """Click-jump (ENDSCROLL without THUMBTRACK) uses committed path."""
+        drag = MagicMock()
+        release = MagicMock()
+        with patch("video_comparator.ui.controls.wx.Slider") as mock_slider_class, patch(
+            "video_comparator.ui.controls.wx.StaticText"
+        ):
+            mock_slider = MagicMock()
+            mock_slider.GetMax.return_value = 10000
+            mock_slider.GetValue.return_value = 4000
+            mock_slider_class.return_value = mock_slider
+
+            slider = TimelineSlider(
+                self.parent,
+                self.timeline_controller,
+                on_scrub_drag=drag,
+                on_scrub_release=release,
+            )
+            slider._on_end_scroll(MagicMock())
+
+            drag.assert_not_called()
+            release.assert_called_once()
 
 
-@unittest.skip("requires-BP8")
 class TestSyncControls(unittest.TestCase):
     """Test cases for SyncControls class."""
 
@@ -656,7 +710,6 @@ class TestSyncControls(unittest.TestCase):
             self.assertEqual(controls.get_offset_label(), mock_static_text)
 
 
-@unittest.skip("requires-BP8")
 class TestZoomControls(unittest.TestCase):
     """Test cases for ZoomControls class."""
 
@@ -983,7 +1036,6 @@ class TestZoomControls(unittest.TestCase):
             self.assertEqual(controls.get_zoom_label(), mock_static_text)
 
 
-@unittest.skip("requires-BP8")
 class TestControlPanel(unittest.TestCase):
     """Test cases for ControlPanel class."""
 

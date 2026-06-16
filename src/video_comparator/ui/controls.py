@@ -27,32 +27,34 @@ class TimelineSlider:
         self,
         parent: wx.Window,
         timeline_controller: TimelineController,
+        *,
+        on_scrub_drag: Optional[Callable[[], None]] = None,
+        on_scrub_release: Optional[Callable[[], None]] = None,
         on_position_changed: Optional[Callable[[], None]] = None,
-        get_committed_frame_v1: Optional[Callable[[], Optional[int]]] = None,
-        get_committed_frame_v2: Optional[Callable[[], Optional[int]]] = None,
     ) -> None:
         """Initialize timeline slider with parent and timeline controller.
 
         Args:
             parent: Parent wx.Window widget
             timeline_controller: TimelineController for position management
-            on_position_changed: Optional callback invoked when user changes position (e.g. to request frames)
-            get_committed_frame_v1: Optional UI chrome — committed frame label for video 1 pane
-                (not scheduling; BP8 wires ``presentation_ordinal`` from delivery package)
-            get_committed_frame_v2: Optional UI chrome — committed frame label for video 2 pane
+            on_scrub_drag: Callback while thumb is dragging (preview delivery)
+            on_scrub_release: Callback on thumb release or click-jump (committed delivery)
+            on_position_changed: Deprecated alias for ``on_scrub_release``
         """
         self.parent: wx.Window = parent
         self.timeline_controller: TimelineController = timeline_controller
-        self._on_position_changed: Optional[Callable[[], None]] = on_position_changed
-        self._get_committed_frame_v1: Optional[Callable[[], Optional[int]]] = get_committed_frame_v1
-        self._get_committed_frame_v2: Optional[Callable[[], Optional[int]]] = get_committed_frame_v2
+        self._on_scrub_drag: Optional[Callable[[], None]] = on_scrub_drag
+        self._on_scrub_release: Optional[Callable[[], None]] = on_scrub_release or on_position_changed
         self._updating_from_controller: bool = False
+        self._scrub_drag_seen: bool = False
 
         self._update_slider_range()
 
-        self.position_label: wx.StaticText = wx.StaticText(parent, label="00:00:00.000 / Frame 0")
+        self.position_label: wx.StaticText = wx.StaticText(parent, label="00:00:00.000")
 
-        self.slider.Bind(wx.EVT_SLIDER, self._on_slider_change)
+        self.slider.Bind(wx.EVT_SCROLL_THUMBTRACK, self._on_thumb_track)
+        self.slider.Bind(wx.EVT_SCROLL_THUMBRELEASE, self._on_thumb_release)
+        self.slider.Bind(wx.EVT_SCROLL_ENDSCROLL, self._on_end_scroll)  # type: ignore[attr-defined]
 
         self._update_position_display()
 
@@ -73,11 +75,8 @@ class TimelineSlider:
         else:
             self.slider.SetRange(min_milliseconds, max_milliseconds)
 
-    def _on_slider_change(self, event: wx.CommandEvent) -> None:
-        """Handle slider value change. Updates position, display, and requests frames at new position."""
-        if self._updating_from_controller:
-            return
-
+    def _sync_timeline_from_slider(self) -> None:
+        """Read slider ms value into timeline controller and refresh intent label."""
         milliseconds = self.slider.GetValue()
         timestamp = milliseconds / 1000.0
         min_p, max_p = self.timeline_controller.get_effective_range()
@@ -90,21 +89,44 @@ class TimelineSlider:
         finally:
             self._updating_from_controller = False
         self._update_position_display()
-        if self._on_position_changed is not None:
-            self._on_position_changed()
 
-    def _committed_frame_display(self, getter: Optional[Callable[[], Optional[int]]]) -> str:
-        if getter is not None:
-            index = getter()
-            if index is not None:
-                return str(index)
-        return "?"
+    def _on_thumb_track(self, event: wx.Event) -> None:
+        """Thumb drag: update intent **T** and request preview pictures."""
+        if self._updating_from_controller:
+            event.Skip()
+            return
+        self._scrub_drag_seen = True
+        self._sync_timeline_from_slider()
+        if self._on_scrub_drag is not None:
+            self._on_scrub_drag()
+        event.Skip()
+
+    def _on_thumb_release(self, event: wx.Event) -> None:
+        """Thumb release: committed delivery at intent **T**."""
+        if self._updating_from_controller:
+            event.Skip()
+            return
+        self._sync_timeline_from_slider()
+        if self._on_scrub_release is not None:
+            self._on_scrub_release()
+        self._scrub_drag_seen = False
+        event.Skip()
+
+    def _on_end_scroll(self, event: wx.Event) -> None:
+        """Click-jump without drag uses committed delivery (no prior THUMBTRACK)."""
+        if self._updating_from_controller:
+            event.Skip()
+            return
+        if not self._scrub_drag_seen:
+            self._sync_timeline_from_slider()
+            if self._on_scrub_release is not None:
+                self._on_scrub_release()
+        self._scrub_drag_seen = False
+        event.Skip()
 
     def _update_position_display(self) -> None:
-        """Update the position display label with intent time and committed frame indices."""
+        """Update the position display label with intent **T** in seconds only."""
         position = self.timeline_controller.current_position
-        frame1 = self._committed_frame_display(self._get_committed_frame_v1)
-        frame2 = self._committed_frame_display(self._get_committed_frame_v2)
 
         hours = int(position // 3600)
         minutes = int((position % 3600) // 60)
@@ -112,8 +134,7 @@ class TimelineSlider:
         milliseconds = int((position % 1) * 1000)
 
         time_str = f"{hours:02d}:{minutes:02d}:{seconds:02d}.{milliseconds:03d}"
-        label_text = f"{time_str} / Frame {frame1} (V1), {frame2} (V2)"
-        self.position_label.SetLabel(label_text)
+        self.position_label.SetLabel(time_str)
 
     def update_position(self) -> None:
         """Update slider position and display from timeline controller.
@@ -475,6 +496,8 @@ class ControlPanel:
         timeline_controller: TimelineController,
         video_pane1: VideoPane,
         video_pane2: VideoPane,
+        on_timeline_scrub_drag: Optional[Callable[[], None]] = None,
+        on_timeline_scrub_release: Optional[Callable[[], None]] = None,
         on_timeline_position_changed: Optional[Callable[[], None]] = None,
         on_sync_offset_changed: Optional[Callable[[], None]] = None,
     ) -> None:
@@ -486,7 +509,9 @@ class ControlPanel:
             timeline_controller: TimelineController for timeline management
             video_pane1: First VideoPane widget
             video_pane2: Second VideoPane widget
-            on_timeline_position_changed: Optional callback when user changes timeline (e.g. slider drag)
+            on_timeline_scrub_drag: Callback during slider thumb drag (preview)
+            on_timeline_scrub_release: Callback on slider release / click-jump (committed)
+            on_timeline_position_changed: Deprecated alias for ``on_timeline_scrub_release``
             on_sync_offset_changed: Optional callback when user changes sync offset (slider or ±1)
         """
         self.parent: wx.Window = parent
@@ -515,13 +540,8 @@ class ControlPanel:
         self.timeline_slider: TimelineSlider = TimelineSlider(
             self.panel,
             timeline_controller,
-            on_position_changed=on_timeline_position_changed,
-            get_committed_frame_v1=(
-                (lambda: video_pane1.get_committed_frame_index()) if video_pane1 is not None else None
-            ),
-            get_committed_frame_v2=(
-                (lambda: video_pane2.get_committed_frame_index()) if video_pane2 is not None else None
-            ),
+            on_scrub_drag=on_timeline_scrub_drag,
+            on_scrub_release=on_timeline_scrub_release or on_timeline_position_changed,
         )
         self.sync_controls: SyncControls = SyncControls(
             self.panel, timeline_controller, on_sync_offset_changed=on_sync_offset_changed

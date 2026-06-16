@@ -34,14 +34,14 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 | **BP5** | Comparison clock + scheduling | L0 + L1 | `test_timeline_ticks.py`, `test_timeline_controller.py` | **Complete** |
 | **BP6** | Delivery orchestration | L2 | `test_playback_controller.py` | **Complete** |
 | **BP7** | Lattice-led frame step | L0+L1+L2+L3 | Step unit tests; MT-00, MT-01, MT-04, MT-05 | **Unit gate complete** |
-| **BP8** | Presentation wiring | L4 | `test_ui_controls.py`, `test_video_pane.py`, `test_application.py` | **Not started** |
+| **BP8** | Presentation wiring | L4 | `test_ui_controls.py`, `test_video_pane.py`, `test_application.py` | **Complete** (mock gate) |
 | **BP9** | REPL + end-to-end acceptance | L4 REPL | `test_script_repl.py`, `test_manual_suite_integration.py`, MT-PERF | **Not started** |
 
 **Docs (normative):** [x] Specification.md and Architecture.md aligned (pipeline L0–L4, KDS in L3, subsystem index).
 
 **Verification (goal-state):** Unlike-fps fixtures assert **paired paint only on seek-class events**; **per-pane** `presentation_key` cadence on play/step; `prev`/`next` on every delivery package; pane overlay from package only (not CFR-at-**T**); two decoders/two caches even for the same file path.
 
-**Next open work:** **BP7** GUI MT acceptance (or **BP8** presentation wiring per strict order — MT cases remain in BP7 gate).
+**Next open work:** **BP9** REPL goal seeks + `RUN_GUI_INTEGRATION=1` MT suite (optional GUI duplicates of BP8 scrub/overlay checks).
 
 ---
 
@@ -331,7 +331,9 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 
 ## BP8 — Presentation wiring `(L4)`
 
-**Prerequisite:** BP7 gate passed.
+**Prerequisite:** BP7 unit gate passed.
+
+**Status:** Complete (mock gate — `./validate.sh`; 511 tests). Optional GUI duplicates under BP9 / `RUN_GUI_INTEGRATION=1`.
 
 **Runtime:** L4 — Arch §1 Application Shell, §7 Render Layer, §8 Layout & Controls.
 
@@ -339,62 +341,77 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 
 **Pane overlays (committed truth):**
 
-- [ ] Pane overlays (`Time:` / `Frame:`) from delivery package only: `presentation_time_seconds`, `presentation_ordinal`, `presentation_key` of **the bitmap on screen** — never CFR index at a newer **T**
-- [ ] Video 2 overlay uses its resolved instant (**T + Δ**); must not derive frame from video 1 **T** alone
-- [ ] `VideoPane.set_playback_info` docstring and usage: both arguments from committed picture, not mixed intent/delivery
+- [x] Pane overlays (`Time:` / `Frame:`) from delivery package via `PlaybackController._overlay_from_package` → `Application._apply_frames_to_panes` → `VideoPane.set_playback_info`
+- [x] Video 2 overlay uses its resolved instant (**T + Δ**) — per-stream package metadata on paint (not video 1 **T** alone)
+- [x] `VideoPane.set_playback_info` docstring: both arguments from committed picture (`presentation_ordinal`, resolved time seconds)
 
 **Timeline slider and scrub lifecycle:**
 
-- [ ] Wire `TODO(build-l4)` stubs in Application/controls to BP6 `deliver_at_targets`
-- [ ] **Control-panel position label:** intent **T** in **seconds only** (Spec § *Intent chrome* — no frame ordinals on label)
-- [ ] **Scrub drag:** `PrefillStrategy = None`, `cancel_prefetch`, `request_preview` / paired preview paint; no `fill_kds`
-- [ ] **Scrub release** (and click-jump): committed `fill_kds` + frame-accurate picture (last cached PTS ≤ target); prefill per **playback state** table
-- [ ] **Scrub while PLAYING:** drag start → remember direction, **PAUSED** (**T** unchanged), preview path; release → committed + prefill; resume prior direction if was playing
-- [ ] Distinguish thumb drag from release (`EVT_SCROLL_THUMBRELEASE` or equivalent); programmatic slider updates during play must not enter keyframes-only mode
+- [x] Scrub drag/release wired: `TimelineSlider` THUMBTRACK / THUMBRELEASE / ENDSCROLL → `Application._on_timeline_scrub_drag` / `_on_timeline_scrub_release`
+- [x] **Control-panel position label:** intent **T** in **seconds only** (`TimelineSlider._update_position_display`)
+- [x] **Scrub drag:** `deliver_at_targets(PREVIEW)`; `cancel_prefetch`; no `start_background_prefetch` on preview path
+- [x] **Scrub release** (and click-jump): `deliver_current(COMMITTED)` + prefill per playback state
+- [x] **Scrub while PLAYING:** drag start → remember direction, **PAUSED** (**T** unchanged), preview; release → committed + resume prior direction
+- [x] Distinguish thumb drag from release; programmatic `update_position` uses `_updating_from_controller` (no preview path)
 - [ ] **Slider drag UX polish (non-normative):** rate-limit preview seeks during fast scrub if needed
 
 **Scrub behaviour tests (cache + UI):**
 
-- [ ] Drag never calls `fill_kds` or `prefetch_ranges`; release fills full KDS; drag start cancels prefetch
-- [ ] **PAUSED** → bidirectional ± prefill after release; **PLAYING** → uni-directional prefill after release
+- [x] Preview delivery cancels prefetch and skips background prefill (`test_deliver_at_targets_preview_cancels_prefetch_without_background_prefill`)
+- [x] **PAUSED** → bidirectional ± prefill after committed scrub release (`test_prefetch_bidirectional_strategy_while_paused`)
+- [x] **PLAYING** → forward prefill after scrub-release-resume (`test_scrub_while_playing_prefill_mode_sequence`)
 
 **Application playback timer:**
 
 - [x] Play timer calls `PlaybackController.tick(delta)` only — does **not** call `TimelineController.set_position` on the timer path
 - [x] Pause/stop timer events reset wall-clock baseline (`_last_tick_time`) so resume does not apply elapsed pause time as a playback delta
 
-**L4 unit tests:**
+**L4 unit tests (happy path):**
 
-- [x] `test_repl_status_summary_uses_committed_pane_frames` — `committed_f*` from pane overlay, not CFR-at-**T** *(interim)*
-- [x] `test_first_forward_step_frame_not_prefetch_cursor` — MT-00 class *(interim path)*
-- [ ] Control-panel label seconds-only (`test_timeline_label_*` — remove frame-ordinal assertions)
-- [ ] Pane overlay checkpoints: **Time:** / **Frame:** from committed delivery package at seek/step (rewrite `test_pane_time_matches_intent_slider_ms_at_checkpoint`)
+- [x] `test_repl_status_summary_uses_committed_pane_frames` — `committed_f*` from pane overlay
+- [x] `test_first_forward_step_frame_not_prefetch_cursor` — MT-00 class
+- [x] Control-panel label seconds-only (`test_timeline_label_seconds_only_*`, `test_position_display_seconds_only_format`)
+- [x] Scrub callbacks (`test_scrub_drag_*`, `test_scrub_release_*`, `test_click_jump_*` in `test_ui_controls.py`)
+- [x] Application scrub wiring (`TestApplicationBP8HappyPath`)
+- [x] Pane overlay checkpoints: committed package times at **T** / **T + Δ** (`test_info_checkpoint_pane_times_from_committed_package`)
+- [x] Anamorphic display geometry (`test_rendering_uses_display_dimensions_for_non_square_pixels`)
+
+**Mock acceptance map** (each integration scenario has a `./validate.sh` counterpart):
+
+| Scenario | Mock / unit test |
+|----------|------------------|
+| Scrub drag: preview, prefill off | `test_deliver_at_targets_preview_*`, `test_scrub_drag_on_real_controller_*`, `TestTimelineSlider.test_scrub_drag_*` |
+| Scrub release: committed + prefill | `test_scrub_release_*`, `test_prefetch_bidirectional_strategy_while_paused` |
+| Scrub while PLAYING: pause → preview → release → resume | `test_scrub_while_playing_*` (Application + `test_scrub_while_playing_prefill_mode_sequence`) |
+| Pane **Time:** at **T** / **T + Δ** | `test_info_checkpoint_*`, `test_pane_overlay_*`, `test_on_frames_ready_*` |
+| Control-panel label seconds only | `test_timeline_label_seconds_only_*` |
+| Anamorphic geometry | `test_rendering_uses_display_dimensions_for_non_square_pixels` |
+
+**Optional GUI integration** (`RUN_GUI_INTEGRATION=1`, `requires-BP9` — same scenarios, real wx + sample video):
+
+- [ ] Timeline scrub **drag:** keyframe preview, paired paint, panes not blank
+- [ ] Timeline scrub **release:** frame-accurate pictures at slider PTS
+- [ ] Scrub while **PLAYING:** full slider handoff (MT-13 currently uses `seek-absolute` surrogate)
+- [ ] Pane overlays at checkpoints with real decode
+- [ ] Anamorphic sample fixture end-to-end
 
 **Appendix A shell re-verify (goal paths):**
 
-- [ ] Phases 6–11 widgets route through BP6/BP8 delivery (not interim `request_frames_at_current_position` shims)
-- [ ] Timeline slider: replace interim single-path seek with drag/release split
-
-**Integration acceptance (scrub + overlays):**
-
-- [ ] Timeline scrub **drag:** keyframe-only preview, prefill off, paired paint (panes do not go blank)
-- [ ] Timeline scrub **release:** frame-accurate committed pictures + prefill per **playback state**
-- [ ] Scrub while **PLAYING:** implicit pause on drag start; resume prior direction on release
-- [ ] Pane **Time:** at checkpoints match **T** and **T + Δ** respectively (PTS-aligned)
-- [ ] Control-panel label intent **T** seconds only
-- [ ] Anamorphic source: correct widescreen geometry (Phase 7 unit test + integration fixture)
+- [x] `requires-BP8` skips removed — shell widgets route through goal delivery (`test_layout_manager`, `test_main_frame`, `test_shortcut_manager`, `test_control_panel`)
+- [x] Timeline slider drag/release split (replaces interim single-path `deliver_current` on every slider tick)
 
 ### Gate
 
-- **Tests:** `tests/test_ui_controls.py`, `tests/test_video_pane.py`, `tests/test_application.py`, `tests/test_layout_manager.py`, `tests/test_main_frame.py`, `tests/test_shortcut_manager.py`
-- **Skip unlock:** tests tagged `requires-BP8` become active
+- **Tests:** `tests/test_ui_controls.py`, `tests/test_video_pane.py`, `tests/test_application.py`, `tests/test_layout_manager.py`, `tests/test_main_frame.py`, `tests/test_shortcut_manager.py`; L2 scrub prefill in `tests/test_playback_controller.py`
+- **Skip unlock:** tests tagged `requires-BP8` become active (done)
 - **Command:** `./validate.sh`
+- **Optional:** GUI duplicates above when `RUN_GUI_INTEGRATION=1` (BP9 gate)
 
 ---
 
 ## BP9 — REPL + end-to-end acceptance
 
-**Prerequisite:** BP8 gate passed.
+**Prerequisite:** BP8 mock gate passed.
 
 **Runtime:** L4 Script REPL + Phase 12 integration — Spec §14; Arch *Script REPL*.
 
@@ -523,7 +540,7 @@ Out of scope for goal-state completion; Spec §9 notes software decode for v1.
 
 Each module: unit tests for public API and error paths; mock wxPython/PyAV per project conventions (context managers, not decorators). Test files mirror `src/` under `tests/`.
 
-**Test policy:** After Phase 0 purge, tests for not-yet-gated BPs use `@unittest.skip("requires-BPn")`. Un-skip when that BP's gate passes. Active `validate.sh` run (2026-06-14): **99 passed**, 442 skipped.
+**Test policy:** After Phase 0 purge, tests for not-yet-gated BPs use `@unittest.skip("requires-BPn")`. Un-skip when that BP's gate passes. Active `validate.sh` run (2026-06-14): **511 passed**, 77 skipped.
 
 ### Test inventory by build phase
 

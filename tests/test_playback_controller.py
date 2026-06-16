@@ -516,6 +516,18 @@ class TestPlaybackControllerGoalDelivery(unittest.TestCase):
         self.frame_cache_video2.request_preview.assert_called_once_with(2000)
         self.frame_cache_video1.request_committed.assert_not_called()
 
+    def test_deliver_at_targets_preview_cancels_prefetch_without_background_prefill(self) -> None:
+        """Scrub drag (PREVIEW): cancel in-flight prefetch; no background prefill submission."""
+        controller = self._controller()
+        self.frame_cache_video1.cancel_prefetch.reset_mock()
+        self.frame_cache_video2.cancel_prefetch.reset_mock()
+        self.frame_cache_video1.start_background_prefetch.reset_mock()
+        controller.deliver_at_targets(DeliveryMode.PREVIEW, 1000, 2000)
+        self.frame_cache_video1.cancel_prefetch.assert_called_once()
+        self.frame_cache_video2.cancel_prefetch.assert_called_once()
+        self.frame_cache_video1.start_background_prefetch.assert_not_called()
+        self.frame_cache_video2.start_background_prefetch.assert_not_called()
+
     def test_deliver_at_targets_single_video_emits_placeholder(self) -> None:
         controller = self._controller(video2=False)
         controller.deliver_at_targets(DeliveryMode.COMMITTED, 1000, 2000)
@@ -559,6 +571,28 @@ class TestPlaybackControllerGoalDelivery(unittest.TestCase):
         controller.deliver_current(DeliveryMode.COMMITTED)
         strategy = self.frame_cache_video1.start_background_prefetch.call_args[0][0]
         self.assertEqual(strategy._mode, PrefillMode.BIDIRECTIONAL)
+
+    def test_scrub_while_playing_prefill_mode_sequence(self) -> None:
+        """PLAYING → scrub drag (preview, no prefill) → release (bidirectional) → resume (forward)."""
+        controller = self._controller()
+        controller.play_forward()
+        self.frame_cache_video1.start_background_prefetch.reset_mock()
+        controller.pause()
+        target_v1, target_v2 = self.timeline_controller.get_target_pts_ticks()
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video1.request_preview.reset_mock()
+        controller.deliver_at_targets(DeliveryMode.PREVIEW, target_v1, target_v2)
+        self.frame_cache_video1.start_background_prefetch.assert_not_called()
+        self.frame_cache_video1.request_preview.assert_called()
+        self.frame_cache_video1.request_committed.assert_not_called()
+        self.frame_cache_video1.start_background_prefetch.reset_mock()
+        controller.deliver_current(DeliveryMode.COMMITTED)
+        bidirectional = self.frame_cache_video1.start_background_prefetch.call_args[0][0]
+        self.assertEqual(bidirectional._mode, PrefillMode.BIDIRECTIONAL)
+        self.frame_cache_video1.start_background_prefetch.reset_mock()
+        controller.play_forward()
+        forward = self.frame_cache_video1.start_background_prefetch.call_args[0][0]
+        self.assertEqual(forward._mode, PrefillMode.FORWARD)
 
     def test_lattice_step_forward_targets_next_presentation_pts(self) -> None:
         controller = self._controller()

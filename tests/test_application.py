@@ -15,7 +15,6 @@ from video_comparator.sync.timeline_controller import TimelineController
 from video_comparator.sync.timeline_ticks import seconds_to_master_ticks
 
 
-@unittest.skip("requires-BP8")
 class TestApplication(unittest.TestCase):
     """Test cases for Application class."""
 
@@ -408,7 +407,7 @@ class TestApplication(unittest.TestCase):
         app._on_sync_offset_changed()
 
         mock_cp.timeline_slider.update_range_after_sync_offset_change.assert_called_once()
-        mock_pc.deliver_current.assert_called_once()
+        mock_pc.refresh_on_sync_offset_change.assert_called_once()
 
     def test_on_sync_offset_changed_skips_frame_request_when_playing(self) -> None:
         """When playing, sync offset change updates timeline UI but does not request frames immediately."""
@@ -923,3 +922,152 @@ class TestApplication(unittest.TestCase):
             app._seek_timeline_seconds(10.0)
         self.assertEqual(timeline.get_master_position_ticks(), seconds_to_master_ticks(10.0))
         mock_frames.assert_called_once()
+
+
+class TestApplicationBP8HappyPath(unittest.TestCase):
+    """BP8 L4 happy path: scrub drag/release, seconds-only label wiring, overlay from package."""
+
+    def setUp(self) -> None:
+        self.settings_manager = MagicMock(spec=SettingsManager)
+        self.error_handler = MagicMock(spec=ErrorHandler)
+        self.error_handler.parent_window = None
+        self.app = Application(
+            settings_manager=self.settings_manager,
+            error_handler=self.error_handler,
+        )
+        meta1 = VideoMetadata(
+            file_path=Path("/a.mp4"),
+            duration=10.0,
+            fps=30.0,
+            width=1920,
+            height=1080,
+            pixel_format="yuv420p",
+            total_frames=300,
+            time_base=0.001,
+        )
+        meta2 = VideoMetadata(
+            file_path=Path("/b.mp4"),
+            duration=10.0,
+            fps=24.0,
+            width=1920,
+            height=1080,
+            pixel_format="yuv420p",
+            total_frames=240,
+            time_base=0.001,
+        )
+        self.app.timeline_controller = TimelineController(meta1, meta2)
+        self.app.timeline_controller.set_position(2.0)
+        self.mock_pc = MagicMock()
+        self.mock_pc.state = PlaybackState.PAUSED
+        self.app.playback_controller = self.mock_pc
+        self.app.control_panel = MagicMock()
+
+    def test_scrub_drag_delivers_preview_at_target_pts(self) -> None:
+        self.app._on_timeline_scrub_drag()
+        self.mock_pc.deliver_at_targets.assert_called_once()
+        args, _ = self.mock_pc.deliver_at_targets.call_args
+        from video_comparator.playback.playback_controller import DeliveryMode
+
+        self.assertIs(args[0], DeliveryMode.PREVIEW)
+
+    def test_scrub_release_delivers_committed(self) -> None:
+        self.app._on_timeline_scrub_release()
+        self.mock_pc.deliver_current.assert_called_once()
+        from video_comparator.playback.playback_controller import DeliveryMode
+
+        self.assertIs(self.mock_pc.deliver_current.call_args[0][0], DeliveryMode.COMMITTED)
+
+    def test_scrub_while_playing_pauses_and_resumes_direction(self) -> None:
+        self.mock_pc.state = PlaybackState.PLAYING
+        self.mock_pc.playback_direction = PlaybackDirection.REVERSE
+        self.app._on_timeline_scrub_drag()
+        self.mock_pc.pause.assert_called_once()
+        self.app._on_timeline_scrub_release()
+        self.mock_pc.play_reverse.assert_called_once()
+
+    def test_on_frames_ready_uses_package_overlay_metadata(self) -> None:
+        import numpy as np
+
+        from video_comparator.cache.frame_result import FrameResult
+        from video_comparator.common.types import FrameRequestStatus
+
+        pane1 = MagicMock()
+        pane2 = MagicMock()
+        self.app.video_pane1 = pane1
+        self.app.video_pane2 = pane2
+        r1 = FrameResult(
+            frame=np.zeros((2, 2, 3), dtype=np.uint8),
+            status=FrameRequestStatus.SUCCESS,
+            presentation_key=1000,
+            resolved_presentation_time_seconds=1.0,
+            presentation_ordinal=30,
+        )
+        r2 = FrameResult(
+            frame=np.zeros((2, 2, 3), dtype=np.uint8),
+            status=FrameRequestStatus.SUCCESS,
+            presentation_key=2000,
+            resolved_presentation_time_seconds=1.5,
+            presentation_ordinal=36,
+        )
+        with patch("video_comparator.app.application.wx.CallAfter", side_effect=lambda fn, *a: fn(*a)):
+            self.app._on_frames_ready(r1, r2, 1.0, 30, 1.5, 36)
+
+        pane1.set_playback_info.assert_called_once_with(1.0, 30)
+        pane2.set_playback_info.assert_called_once_with(1.5, 36)
+
+    def test_scrub_drag_on_real_controller_uses_preview_not_committed(self) -> None:
+        """End-to-end scrub drag hits cache preview path only (no committed / no prefill)."""
+        from unittest.mock import MagicMock
+
+        from tests.frame_cache_stubs import wire_frame_cache_playback_fetch
+        from video_comparator.cache.frame_cache import FrameCache
+        from video_comparator.decode.video_decoder import VideoDecoder
+        from video_comparator.errors.error_handler import ErrorHandler
+        from video_comparator.media.video_metadata import VideoMetadata
+        from video_comparator.playback.playback_controller import PlaybackController
+
+        meta1 = VideoMetadata(
+            file_path=Path("/a.mp4"),
+            duration=10.0,
+            fps=30.0,
+            width=1920,
+            height=1080,
+            pixel_format="yuv420p",
+            total_frames=300,
+            time_base=0.001,
+        )
+        meta2 = VideoMetadata(
+            file_path=Path("/b.mp4"),
+            duration=10.0,
+            fps=24.0,
+            width=1920,
+            height=1080,
+            pixel_format="yuv420p",
+            total_frames=240,
+            time_base=0.001,
+        )
+        timeline = TimelineController(meta1, meta2)
+        timeline.set_position(2.0)
+        decoder1 = MagicMock(spec=VideoDecoder)
+        decoder1.metadata = meta1
+        decoder2 = MagicMock(spec=VideoDecoder)
+        decoder2.metadata = meta2
+        cache1 = MagicMock(spec=FrameCache)
+        cache2 = MagicMock(spec=FrameCache)
+        wire_frame_cache_playback_fetch(cache1, cache2)
+        controller = PlaybackController(
+            timeline,
+            decoder1,
+            decoder2,
+            cache1,
+            cache2,
+            MagicMock(spec=ErrorHandler),
+        )
+        controller.state = PlaybackState.PAUSED
+        self.app.playback_controller = controller
+
+        self.app._on_timeline_scrub_drag()
+
+        cache1.request_preview.assert_called_once()
+        cache1.request_committed.assert_not_called()
+        cache1.start_background_prefetch.assert_not_called()

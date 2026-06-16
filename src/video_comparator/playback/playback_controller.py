@@ -169,6 +169,7 @@ class PlaybackController:
             self.deliver_current()
         elif self.state == PlaybackState.PAUSED:
             self.state = PlaybackState.PLAYING
+            self._submit_prefetch()
         elif self.state == PlaybackState.PLAYING:
             pass
         else:
@@ -280,10 +281,14 @@ class PlaybackController:
         COMMITTED is frame-accurate; PREVIEW is keyframes-only (slider drag). A missing-stream pane
         receives an empty placeholder so the paired paint still fires for the present stream.
         """
+        if mode is DeliveryMode.PREVIEW:
+            self.frame_cache_video1.cancel_prefetch()
+            self.frame_cache_video2.cancel_prefetch()
         result_v1 = self._request_stream(1, target_pts_v1, mode)
         result_v2 = self._request_stream(2, target_pts_v2, mode)
         self._invoke_frame_callback(result_v1, result_v2)
-        self._submit_prefetch()
+        if mode is not DeliveryMode.PREVIEW:
+            self._submit_prefetch()
 
     def deliver_current(self, mode: DeliveryMode = DeliveryMode.COMMITTED) -> None:
         """Paired delivery at the current (**T**, **Δ**) PTS targets (seek / ±10s / load / stop / paused-Δ)."""

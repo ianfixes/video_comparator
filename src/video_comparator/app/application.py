@@ -37,7 +37,7 @@ from video_comparator.errors.error_handler import ErrorHandler
 from video_comparator.input.shortcut_manager import ShortcutManager
 from video_comparator.media.media_loader import MediaLoader
 from video_comparator.media.video_metadata import VideoMetadata
-from video_comparator.playback.playback_controller import PlaybackController
+from video_comparator.playback.playback_controller import DeliveryMode, PlaybackController
 from video_comparator.render.scaling_calculator import ScalingCalculator
 from video_comparator.render.video_pane import VideoPane
 
@@ -105,6 +105,7 @@ class Application:
         self._is_shutting_down: bool = False
         self._script_repl_enabled: bool = False
         self._repl_timed_play_deadline: Optional[float] = None
+        self._scrub_resume_direction: Optional[PlaybackDirection] = None
         self._repl_timed_play_limit_seconds: Optional[float] = None
         self._repl_play_perf = PlayPerfRecorder()
 
@@ -229,7 +230,8 @@ class Application:
                 timeline_controller=self.timeline_controller,
                 video_pane1=self.video_pane1,
                 video_pane2=self.video_pane2,
-                on_timeline_position_changed=self._on_timeline_position_changed,
+                on_timeline_scrub_drag=self._on_timeline_scrub_drag,
+                on_timeline_scrub_release=self._on_timeline_scrub_release,
                 on_sync_offset_changed=self._on_sync_offset_changed,
             )
         else:
@@ -243,7 +245,8 @@ class Application:
                 timeline_controller=self.timeline_controller,
                 video_pane1=self.video_pane1,
                 video_pane2=self.video_pane2,
-                on_timeline_position_changed=self._on_timeline_position_changed,
+                on_timeline_scrub_drag=self._on_timeline_scrub_drag,
+                on_timeline_scrub_release=self._on_timeline_scrub_release,
                 on_sync_offset_changed=self._on_sync_offset_changed,
             )
 
@@ -483,14 +486,34 @@ class Application:
             self.video_pane2.set_frame(frame2)
             self.video_pane2.set_playback_info(time_v2, frame_v2)
 
-    def _on_timeline_position_changed(self) -> None:
-        """Called when user changes timeline position (slider). Committed paired delivery at new T.
+    def _on_timeline_scrub_drag(self) -> None:
+        """Slider thumb drag: preview keyframes at intent **T**; pause play without moving **T**."""
+        if self.playback_controller is None or self.timeline_controller is None:
+            return
+        if self._scrub_resume_direction is None and self.playback_controller.state == PlaybackState.PLAYING:
+            self._scrub_resume_direction = self.playback_controller.playback_direction
+            self.playback_controller.pause()
+        target_v1, target_v2 = self.timeline_controller.get_target_pts_ticks()
+        self.playback_controller.deliver_at_targets(DeliveryMode.PREVIEW, target_v1, target_v2)
 
-        TODO(build-l4): split drag (preview, prefill None) from release/click (committed + prefill);
-        scrub-while-PLAYING implicit pause/resume.
-        """
-        if self.playback_controller is not None:
-            self.playback_controller.deliver_current()
+    def _on_timeline_scrub_release(self) -> None:
+        """Slider release or click-jump: committed frame-accurate delivery at intent **T**."""
+        if self.playback_controller is None:
+            return
+        resume_direction = self._scrub_resume_direction
+        self._scrub_resume_direction = None
+        self.playback_controller.deliver_current(DeliveryMode.COMMITTED)
+        if resume_direction is not None:
+            if resume_direction == PlaybackDirection.REVERSE:
+                self.playback_controller.play_reverse()
+            else:
+                self.playback_controller.play_forward()
+        if self.control_panel is not None:
+            self.control_panel.update_button_states()
+
+    def _on_timeline_position_changed(self) -> None:
+        """Committed seek at current intent **T** (±10 s, REPL seek, legacy slider hook)."""
+        self._on_timeline_scrub_release()
 
     def _on_sync_offset_changed(self) -> None:
         """Called when user changes sync offset (slider or ±1). Refresh timeline UI and frames when not playing."""
