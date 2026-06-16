@@ -33,7 +33,7 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 | **BP4** | Prefill + `PtsRange` | L3 § Prefill | `test_prefill_strategy.py`, `test_presentation_ticks.py`, cache prefetch | **Complete** |
 | **BP5** | Comparison clock + scheduling | L0 + L1 | `test_timeline_ticks.py`, `test_timeline_controller.py` | **Complete** |
 | **BP6** | Delivery orchestration | L2 | `test_playback_controller.py` | **Complete** |
-| **BP7** | Lattice-led frame step | L0+L1+L2+L3 | Step unit tests; MT-00, MT-01, MT-04, MT-05 | **Not started** |
+| **BP7** | Lattice-led frame step | L0+L1+L2+L3 | Step unit tests; MT-00, MT-01, MT-04, MT-05 | **Unit gate complete** |
 | **BP8** | Presentation wiring | L4 | `test_ui_controls.py`, `test_video_pane.py`, `test_application.py` | **Not started** |
 | **BP9** | REPL + end-to-end acceptance | L4 REPL | `test_script_repl.py`, `test_manual_suite_integration.py`, MT-PERF | **Not started** |
 
@@ -41,7 +41,7 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 
 **Verification (goal-state):** Unlike-fps fixtures assert **paired paint only on seek-class events**; **per-pane** `presentation_key` cadence on play/step; `prev`/`next` on every delivery package; pane overlay from package only (not CFR-at-**T**); two decoders/two caches even for the same file path.
 
-**Next open work:** **BP7** — strictly in order.
+**Next open work:** **BP7** GUI MT acceptance (or **BP8** presentation wiring per strict order — MT cases remain in BP7 gate).
 
 ---
 
@@ -291,15 +291,27 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 
 **Prerequisite:** BP6 gate passed.
 
+**Status:** Unit gate complete (`TestPlaybackControllerBP7LatticeStep`, `TestApplicationBP7Step`; 305 tests in `./validate.sh`). GUI MT acceptance pending.
+
 **Runtime:** Cross-layer — Spec *Frame stepping (PTS-first)*; Arch *Lattice-led frame step*.
 
 ### Implementation
 
-- [ ] **Lattice-led step:** `.` / `,` choose V1 `target_pts` from `next_presentation_pts` / `prev_presentation_pts` when known → **propagate T** from V1 target → derive V2 at **T + Δ** → deliver → **reconcile T** once from V1 delivered `presentation_key`; update intent chrome once
-- [ ] **Frame step delivery:** per-stream `request_committed`; **per-pane** paint (not paired seek paint)
-- [ ] **Discrete mode:** no backward flash on forward step when **T** increased
-- [ ] Forward step: monotonic `presentation_key` per stream (hold allowed on sparse lattice); O(1) decode per stream when target inside filled KDS
-- [ ] REPL `step` uses committed path (same as UI frame step)
+- [x] **Lattice-led step:** `.` / `,` choose V1 `target_pts` from `next_presentation_pts` / `prev_presentation_pts` when known → **propagate T** from V1 target → derive V2 at **T + Δ** → deliver → **reconcile T** once from V1 delivered `presentation_key`; update intent chrome once (headless + REPL unit tests; UI hotkeys wired in Application, L4 chrome refresh in **BP8**)
+- [x] **Frame step delivery:** per-stream `request_committed` with `lattice_target=True`; paired callback (per-pane packages)
+- [x] **Discrete mode:** no backward flash on forward step when **T** increased (`test_forward_step_monotonic_presentation_keys_and_master_t`)
+- [ ] Forward step: monotonic `presentation_key` per stream (hold allowed on sparse lattice); O(1) decode per stream when target inside filled KDS — **GUI / real-cache integration**
+- [x] REPL `step` uses committed path (same as UI frame step) (`TestApplicationBP7Step`)
+
+**L2+L3 unit tests (happy path):**
+
+- [x] Lattice forward/backward targets `next_pts` / `prev_pts` with `lattice_target=True`
+- [x] V2 target at **T + Δ** after propagate (`test_forward_step_derives_v2_at_timeline_plus_delta`)
+- [x] Fallback step without lattice neighbours (`test_fallback_step_without_lattice_neighbours_*`)
+- [x] Forward step ignores stale `prev_pts` when stepping forward
+- [x] Batch backward steps decrease master **T** from midpoint
+- [x] Single reconcile from delivered V1 PTS (`test_step_reconcile_updates_master_once_*`)
+- [x] Acyclic one request per stream (`test_step_issues_exactly_one_request_per_stream_acyclic` in `TestPlaybackControllerGoalDelivery`)
 
 **Integration acceptance (step-focused):**
 

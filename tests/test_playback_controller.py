@@ -8,10 +8,12 @@ from unittest.mock import MagicMock
 import numpy as np
 
 from tests.frame_cache_stubs import wire_frame_cache_playback_fetch
+from video_comparator.app.application import Application
 from video_comparator.cache.frame_cache import FrameCache, InvalidPresentationKeyError
 from video_comparator.cache.frame_result import FrameResult
 from video_comparator.cache.prefill_strategy import PrefillMode
 from video_comparator.common.types import FrameRequestStatus, PlaybackDirection, PlaybackState
+from video_comparator.config.settings_manager import SettingsManager
 from video_comparator.decode.video_decoder import VideoDecoder
 from video_comparator.errors.error_handler import ErrorHandler
 from video_comparator.media.video_metadata import VideoMetadata
@@ -852,3 +854,281 @@ class TestPlaybackControllerBP6HappyPath(unittest.TestCase):
         self.assertGreaterEqual(r2.presentation_key, 0)
         self.assertEqual(ord1, r1.presentation_ordinal)
         self.assertEqual(ord2, r2.presentation_ordinal)
+
+
+class _LatticeStepFixture(unittest.TestCase):
+    """Shared unlike-fps timeline + mock caches for BP7 lattice-step tests."""
+
+    metadata_30fps: VideoMetadata
+    metadata_24fps: VideoMetadata
+    timeline_controller: TimelineController
+    frame_cache_video1: MagicMock
+    frame_cache_video2: MagicMock
+
+    def setUp(self) -> None:
+        self.metadata_30fps = VideoMetadata(
+            file_path=Path("/test/video1.avi"),
+            duration=10.0,
+            fps=30.0,
+            width=1920,
+            height=1080,
+            pixel_format="yuv420p",
+            total_frames=300,
+            time_base=0.001,
+        )
+        self.metadata_24fps = VideoMetadata(
+            file_path=Path("/test/video2.avi"),
+            duration=10.0,
+            fps=24.0,
+            width=1920,
+            height=1080,
+            pixel_format="yuv420p",
+            total_frames=240,
+            time_base=0.001,
+        )
+        self.timeline_controller = TimelineController(self.metadata_30fps, self.metadata_24fps)
+        self.decoder_video1 = MagicMock(spec=VideoDecoder)
+        self.decoder_video1.metadata = self.metadata_30fps
+        self.decoder_video2 = MagicMock(spec=VideoDecoder)
+        self.decoder_video2.metadata = self.metadata_24fps
+        self.frame_cache_video1 = MagicMock(spec=FrameCache)
+        self.frame_cache_video2 = MagicMock(spec=FrameCache)
+        wire_frame_cache_playback_fetch(self.frame_cache_video1, self.frame_cache_video2)
+        self.error_handler = MagicMock(spec=ErrorHandler)
+        self.callbacks: list[tuple[FrameResult, FrameResult]] = []
+
+    def _effective_midpoint_seconds(self) -> float:
+        min_s, max_s = self.timeline_controller.get_effective_range()
+        return (min_s + max_s) / 2.0
+
+    def _controller(self) -> PlaybackController:
+        return PlaybackController(
+            self.timeline_controller,
+            self.decoder_video1,
+            self.decoder_video2,
+            self.frame_cache_video1,
+            self.frame_cache_video2,
+            self.error_handler,
+            frame_callback=lambda r1, r2, *_: self.callbacks.append((r1, r2)),
+        )
+
+    @staticmethod
+    def _result(
+        key: int,
+        *,
+        next_pts: Optional[int] = None,
+        prev_pts: Optional[int] = None,
+    ) -> FrameResult:
+        return FrameResult(
+            frame=np.zeros((4, 4, 3), dtype=np.uint8),
+            status=FrameRequestStatus.SUCCESS,
+            presentation_key=key,
+            resolved_presentation_time_seconds=key * 0.001,
+            presentation_ordinal=key,
+            next_presentation_pts=next_pts,
+            prev_presentation_pts=prev_pts,
+        )
+
+    def _seed_lattice_at_midpoint(self, controller: PlaybackController) -> int:
+        """Deliver at midpoint and return V1 PTS for lattice chaining."""
+        self.timeline_controller.set_position(self._effective_midpoint_seconds())
+        controller.play()
+        controller.pause()
+        v1_pts = self.timeline_controller.get_resolved_pts_ticks_video1()
+        step = nominal_frame_period_pts_ticks(self.metadata_30fps)
+        controller._last_result_video1 = self._result(v1_pts, next_pts=v1_pts + step, prev_pts=max(0, v1_pts - step))
+        controller._last_result_video2 = self._result(
+            self.timeline_controller.get_resolved_pts_ticks_video2(),
+            next_pts=None,
+            prev_pts=None,
+        )
+        return v1_pts
+
+
+class TestPlaybackControllerBP7LatticeStep(_LatticeStepFixture):
+    """BP7 happy path: lattice-led frame step (L0+L1+L2 headless)."""
+
+    def test_lattice_forward_step_targets_next_pts_with_lattice_target(self) -> None:
+        controller = self._controller()
+        v1_pts = self._seed_lattice_at_midpoint(controller)
+        next_pts = v1_pts + nominal_frame_period_pts_ticks(self.metadata_30fps)
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
+
+        controller.frame_step_forward()
+
+        self.frame_cache_video1.request_committed.assert_called_once_with(next_pts, lattice_target=True)
+        self.frame_cache_video2.request_committed.assert_called_once()
+        self.assertTrue(self.frame_cache_video2.request_committed.call_args.kwargs.get("lattice_target", False))
+
+    def test_lattice_backward_step_targets_prev_pts(self) -> None:
+        controller = self._controller()
+        v1_pts = self._seed_lattice_at_midpoint(controller)
+        prev_pts = max(0, v1_pts - nominal_frame_period_pts_ticks(self.metadata_30fps))
+        self.frame_cache_video1.request_committed.reset_mock()
+
+        controller.frame_step_backward()
+
+        self.frame_cache_video1.request_committed.assert_called_once_with(prev_pts, lattice_target=True)
+
+    def test_forward_step_derives_v2_at_timeline_plus_delta(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_sync_offset(5)
+        v1_pts = self._seed_lattice_at_midpoint(controller)
+        self.frame_cache_video1.request_committed = MagicMock(
+            side_effect=lambda t, **_: self._result(t, next_pts=t + 33)
+        )
+        self.frame_cache_video2.request_committed = MagicMock(side_effect=lambda t, **_: self._result(t))
+
+        controller.frame_step_forward()
+
+        expected_v2 = self.timeline_controller.get_resolved_pts_ticks_video2()
+        self.frame_cache_video2.request_committed.assert_called_once_with(expected_v2, lattice_target=True)
+        self.assertNotEqual(
+            self.frame_cache_video1.request_committed.call_args.args[0],
+            expected_v2,
+        )
+
+    def test_forward_step_monotonic_presentation_keys_and_master_t(self) -> None:
+        """Forward steps must not decrease V1 presentation_key or master **T** (no backward flash)."""
+        controller = self._controller()
+        v1_pts = self._seed_lattice_at_midpoint(controller)
+        step = nominal_frame_period_pts_ticks(self.metadata_30fps)
+        self.frame_cache_video1.request_committed = MagicMock(
+            side_effect=lambda t, **_: self._result(t, next_pts=t + step)
+        )
+        self.frame_cache_video2.request_committed = MagicMock(side_effect=lambda t, **_: self._result(t))
+
+        prev_key = v1_pts
+        prev_ticks = self.timeline_controller.get_master_position_ticks()
+        for i in range(3):
+            cur = v1_pts + step * i
+            controller._last_result_video1 = self._result(cur, next_pts=cur + step)
+            controller.frame_step_forward()
+            r1, _ = self.callbacks[-1]
+            self.assertGreaterEqual(r1.presentation_key, prev_key)
+            self.assertGreaterEqual(self.timeline_controller.get_master_position_ticks(), prev_ticks)
+            prev_key = r1.presentation_key
+            prev_ticks = self.timeline_controller.get_master_position_ticks()
+
+    def test_fallback_step_without_lattice_neighbours_uses_frame_period(self) -> None:
+        controller = self._controller()
+        self.timeline_controller.set_position(self._effective_midpoint_seconds())
+        controller.play()
+        controller.pause()
+        controller._last_result_video1 = None
+        controller._last_result_video2 = None
+        before_ticks = self.timeline_controller.get_master_position_ticks()
+        expected_target = self.timeline_controller.step_target_pts_video1(reverse=False)
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
+
+        controller.frame_step_forward()
+
+        self.frame_cache_video1.request_committed.assert_called_once_with(expected_target, lattice_target=True)
+        self.assertGreater(self.timeline_controller.get_master_position_ticks(), before_ticks)
+        self.assertEqual(
+            self.timeline_controller.get_master_position_ticks(),
+            self.timeline_controller.master_ticks_from_video1_pts(expected_target),
+        )
+
+    def test_forward_step_ignores_stale_prev_when_stepping_forward(self) -> None:
+        controller = self._controller()
+        v1_pts = self._seed_lattice_at_midpoint(controller)
+        next_pts = v1_pts + nominal_frame_period_pts_ticks(self.metadata_30fps)
+        controller._last_result_video1 = self._result(
+            v1_pts,
+            next_pts=next_pts,
+            prev_pts=0,
+        )
+        self.frame_cache_video1.request_committed.reset_mock()
+
+        controller.frame_step_forward()
+
+        self.frame_cache_video1.request_committed.assert_called_once_with(next_pts, lattice_target=True)
+
+    def test_batch_backward_steps_decrease_master_t_from_midpoint(self) -> None:
+        controller = self._controller()
+        v1_pts = self._seed_lattice_at_midpoint(controller)
+        step = nominal_frame_period_pts_ticks(self.metadata_30fps)
+        self.frame_cache_video1.request_committed = MagicMock(
+            side_effect=lambda t, **_: self._result(t, prev_pts=max(0, t - step), next_pts=t + step)
+        )
+        self.frame_cache_video2.request_committed = MagicMock(side_effect=lambda t, **_: self._result(t))
+        start_ticks = self.timeline_controller.get_master_position_ticks()
+
+        for i in range(3):
+            cur = v1_pts - step * i
+            controller._last_result_video1 = self._result(cur, prev_pts=max(0, cur - step), next_pts=cur + step)
+            controller.frame_step_backward()
+
+        self.assertLess(self.timeline_controller.get_master_position_ticks(), start_ticks)
+
+    def test_step_reconcile_updates_master_once_from_delivered_v1_pts(self) -> None:
+        controller = self._controller()
+        self._seed_lattice_at_midpoint(controller)
+        delivered = self.timeline_controller.get_resolved_pts_ticks_video1() + 2 * nominal_frame_period_pts_ticks(
+            self.metadata_30fps
+        )
+        self.frame_cache_video1.request_committed = MagicMock(return_value=self._result(delivered))
+        self.frame_cache_video2.request_committed = MagicMock(side_effect=lambda t, **_: self._result(t))
+
+        controller.frame_step_forward()
+
+        self.assertEqual(
+            self.timeline_controller.get_master_position_ticks(),
+            self.timeline_controller.master_ticks_from_video1_pts(delivered),
+        )
+        self.assertEqual(self.frame_cache_video1.request_committed.call_count, 1)
+
+
+class TestApplicationBP7Step(_LatticeStepFixture):
+    """BP7: Application / REPL step dispatches to PlaybackController lattice path (no wx)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.application = Application(
+            settings_manager=MagicMock(spec=SettingsManager),
+            error_handler=self.error_handler,
+        )
+        self.application.timeline_controller = self.timeline_controller
+        self.application.metadata_video1 = self.metadata_30fps
+        self.application.metadata_video2 = self.metadata_24fps
+        self.application.decoder_video1 = self.decoder_video1
+        self.application.decoder_video2 = self.decoder_video2
+        self.application.frame_cache_video1 = self.frame_cache_video1
+        self.application.frame_cache_video2 = self.frame_cache_video2
+        self.application.playback_controller = self._controller()
+        self.application.control_panel = MagicMock()
+        self.timeline_slider = MagicMock()
+        self.application.control_panel.timeline_slider = self.timeline_slider
+
+    def test_execute_script_step_one_issues_lattice_committed_request(self) -> None:
+        controller = self.application.playback_controller
+        assert controller is not None
+        self._seed_lattice_at_midpoint(controller)
+        self.frame_cache_video1.request_committed.reset_mock()
+        self.frame_cache_video2.request_committed.reset_mock()
+
+        result = self.application.execute_script_command("step 1")
+
+        self.assertTrue(str(result).startswith("OK:"))
+        self.assertEqual(self.frame_cache_video1.request_committed.call_count, 1)
+        self.assertTrue(self.frame_cache_video1.request_committed.call_args.kwargs.get("lattice_target", False))
+        self.timeline_slider.update_position.assert_called()
+
+    def test_execute_script_step_two_issues_two_committed_requests(self) -> None:
+        controller = self.application.playback_controller
+        assert controller is not None
+        v1_pts = self._seed_lattice_at_midpoint(controller)
+        step = nominal_frame_period_pts_ticks(self.metadata_30fps)
+        self.frame_cache_video1.request_committed = MagicMock(
+            side_effect=lambda t, **_: self._result(t, next_pts=t + step, prev_pts=max(0, t - step))
+        )
+        self.frame_cache_video2.request_committed = MagicMock(side_effect=lambda t, **_: self._result(t))
+
+        result = self.application.execute_script_command("step 2")
+
+        self.assertTrue(str(result).startswith("OK:"))
+        self.assertEqual(self.frame_cache_video1.request_committed.call_count, 2)
+        self.assertEqual(self.frame_cache_video2.request_committed.call_count, 2)
