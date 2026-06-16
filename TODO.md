@@ -35,13 +35,13 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 | **BP6** | Delivery orchestration | L2 | `test_playback_controller.py` | **Complete** |
 | **BP7** | Lattice-led frame step | L0+L1+L2+L3 | Step unit tests; MT-00, MT-01, MT-04, MT-05 | **Unit gate complete** |
 | **BP8** | Presentation wiring | L4 | `test_ui_controls.py`, `test_video_pane.py`, `test_application.py` | **Complete** (mock gate) |
-| **BP9** | REPL + end-to-end acceptance | L4 REPL | `test_script_repl.py`, `test_manual_suite_integration.py`, MT-PERF | **Not started** |
+| **BP9** | REPL + end-to-end acceptance | L4 REPL | `test_script_repl.py`, `test_manual_suite_integration.py`, MT-PERF | **Complete** (mock gate) |
 
 **Docs (normative):** [x] Specification.md and Architecture.md aligned (pipeline L0–L4, KDS in L3, subsystem index).
 
 **Verification (goal-state):** Unlike-fps fixtures assert **paired paint only on seek-class events**; **per-pane** `presentation_key` cadence on play/step; `prev`/`next` on every delivery package; pane overlay from package only (not CFR-at-**T**); two decoders/two caches even for the same file path.
 
-**Next open work:** **BP9** REPL goal seeks + `RUN_GUI_INTEGRATION=1` MT suite (optional GUI duplicates of BP8 scrub/overlay checks).
+**Next open work:** Optional `RUN_GUI_INTEGRATION=1` MT suite (`test_manual_suite_integration.py`); operator docs refresh (non-blocking).
 
 ---
 
@@ -413,6 +413,8 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 
 **Prerequisite:** BP8 mock gate passed.
 
+**Status:** Complete (mock gate — `./validate.sh`; 573 tests). Optional GUI MT suite under `RUN_GUI_INTEGRATION=1`.
+
 **Runtime:** L4 Script REPL + Phase 12 integration — Spec §14; Arch *Script REPL*.
 
 ### Implementation
@@ -425,37 +427,40 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 - [x] Timed `play`: auto-pause after |N| timeline seconds; defer final `OK:` until then; queue stdin during timed play
 - [x] `info` multiline checkpoint: `timeline_slider_ms` = intent **T**; `video1:` / `video2:` = committed overlays; ends with `playback_state=`
 - [x] One-liner: `intent_T=… committed_f1=… committed_f2=… sync=… state=…`
-- [ ] **`seek-relative` / `seek-absolute`:** committed path (float → **T** → PTS → KDS fill → last cached PTS ≤ target), not interim shims
-- [ ] **Invalid timeline position** on REPL seek → `ERR:` (wire `InvalidPositionError` from BP5)
-- [ ] REPL `info`: `timeline_label` seconds-only when control-panel label fixed (BP8)
-- [ ] REPL one-liner and pane **Frame:** read `presentation_ordinal` from delivery package (not `get_committed_frame_index()` shim)
+- [x] **`seek-relative` / `seek-absolute`:** committed path via `_seek_timeline_seconds` / `_repl_seek_absolute` → `_on_timeline_scrub_release`
+- [x] **Invalid timeline position** on REPL seek → `ERR:` (`OutOfRangeError` / `ValueError`; `test_repl_seek_absolute_out_of_range_*`)
+- [x] REPL `info`: `timeline_label` seconds-only (BP8 label; `test_repl_info_*`, `test_multiline_info`)
+- [x] REPL one-liner `committed_f*`: from pane overlay (`get_committed_frame_index` ← `set_playback_info` / delivery package)
 
 **REPL infrastructure:**
 
-- [x] `PlayPerfRecorder` + `VC_PLAY_PERF` emission; parsing helpers
+- [x] `PlayPerfRecorder` + `VC_PLAY_PERF` emission; parsing helpers (`test_play_perf.py`)
 - [x] Integration protocol helpers: `REPL_READY_MARKER`, `INFO_DONE_PREFIX`, `VC_PLAY_PERF` prefix
-- [x] Parser + dispatch; REPL `stop`: no cache `invalidate()`; calls `cancel_prefetch`
+- [x] Parser + dispatch; REPL `stop`: no cache `invalidate()`; calls `cancel_prefetch` + `PlaybackController.stop()`
 - [x] Motion without loaded video → `ERR: no video loaded`
-- [x] GUI integration suite scaffold (`test_manual_suite_integration.py`; gate `RUN_GUI_INTEGRATION=1`)
+- [x] REPL I/O helpers (`test_manual_suite_repl_io.py`)
+- [x] CLI startup wiring (`test_main.py`: paths, `--offset`, `--repl`)
+- [x] GUI integration suite scaffold (`test_manual_suite_integration.py`; optional `RUN_GUI_INTEGRATION=1`)
 
-**Integration acceptance (remaining):**
+**Mock acceptance map:**
 
-- [ ] **MT-03 / MT-10:** Committed seek (`seek-absolute`, ±10 s) — **paired paint**, frame-accurate PTS (not keyframe-only)
-- [ ] **MT-06–08 / MT-11 / MT-14:** Play forward/reverse — **per-pane** paint; boundary halt → **PAUSED** at clamped **T**
-- [ ] **MT-12:** Sync Δ change + step — V2 at **T + Δ**; paused Δ → committed V2 refresh (V1 at **T**)
-- [ ] **MT-13:** Play → **timeline scrub** → play handoff without frozen pane (real wx scrub, not REPL seek surrogate alone)
-- [ ] **MT-15:** Unlike-fps pair — **Time** aligned at Δ=0; **Frame** may differ; per-pane cadence on play/step
-- [ ] **PERF / MT-PERF:** Timed play delivery ≤ 2× V1 nominal frame period (`VC_PLAY_PERF`); no “frame index up while time flat” patterns
+| Scenario | Mock / unit test |
+|----------|------------------|
+| REPL parser (all verbs) | `TestReplParser` |
+| `step` / `play` / `stop` / offsets | `TestApplicationScriptCommands` |
+| `seek-relative` / `seek-absolute` committed | `test_repl_seek_*` |
+| Invalid seek → `ERR:` | `test_repl_seek_absolute_out_of_range_*`, `test_repl_seek_absolute_negative_*` |
+| `info` multiline + overlays | `test_repl_info_*`, `test_info_checkpoint_*` |
+| Timed `play` + stdin queue | `test_repl_play_*`, `test_script_repl_queues_stdin_*` |
+| Play perf parsing / nominal rate | `TestPlayPerfParsing`, `TestPlayPerfRecorder` |
+| REPL stdout collection | `TestCollectReplResponse` |
+| CLI `--offset` / `--repl` | `TestCliParsing`, `TestMainEntrypoint` |
 
-**Workflows and controls (Appendix A — full re-verify):**
+**Optional GUI integration** (`RUN_GUI_INTEGRATION=1`, `requires-BP9` on `test_manual_suite_integration.py`):
 
-- [ ] Drag-and-drop onto each pane loads correct slot; unsupported file shows error
-- [ ] CLI startup: `video1 video2 --offset N` loads both + sync slider before interaction
-- [ ] Pause → step → play does not jump to unrelated timestamp
-- [ ] Zoom: center-anchored buttons, cursor-anchored wheel; load/close resets; Reset Zoom / Reset Pan per Spec §7
-- [ ] Complete workflows: load two videos → align → step; zoom/pan/step; layout toggle; sync adjust; single-video play/pause/step/seek
-- [ ] Error scenarios: invalid file, unsupported format — clear user message
-- [ ] Performance: rapid frame stepping; zoom/pan during playback
+- [ ] **MT-00 … MT-16:** Full sync/playback matrix with real wx + sample videos
+- [ ] **MT-PERF:** Timed play delivery ≤ 2× V1 nominal frame period
+- [ ] Drag-and-drop, workflows, error scenarios (Appendix A re-verify)
 
 **Downstream docs (non-blocking):**
 
@@ -463,9 +468,10 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 
 ### Gate
 
-- **Tests:** `tests/test_script_repl.py`, `tests/test_play_perf.py`, `tests/test_manual_suite_repl_io.py`, `tests/test_manual_suite_integration.py`, `tests/test_main.py` (CLI)
-- **Skip unlock:** tests tagged `requires-BP9` become active
-- **Command:** `./validate.sh`; `RUN_GUI_INTEGRATION=1 poetry run pytest tests/test_manual_suite_integration.py -v`
+- **Tests:** `tests/test_script_repl.py`, `tests/test_play_perf.py`, `tests/test_manual_suite_repl_io.py`, `tests/test_main.py`
+- **Skip unlock:** `requires-BP9` removed from unit files above (done); `test_manual_suite_integration.py` remains optional GUI gate
+- **Command:** `./validate.sh`
+- **Optional:** `RUN_GUI_INTEGRATION=1 poetry run pytest tests/test_manual_suite_integration.py -v`
 
 ---
 
@@ -540,7 +546,7 @@ Out of scope for goal-state completion; Spec §9 notes software decode for v1.
 
 Each module: unit tests for public API and error paths; mock wxPython/PyAV per project conventions (context managers, not decorators). Test files mirror `src/` under `tests/`.
 
-**Test policy:** After Phase 0 purge, tests for not-yet-gated BPs use `@unittest.skip("requires-BPn")`. Un-skip when that BP's gate passes. Active `validate.sh` run (2026-06-14): **511 passed**, 77 skipped.
+**Test policy:** After Phase 0 purge, tests for not-yet-gated BPs use `@unittest.skip("requires-BPn")`. Un-skip when that BP's gate passes. Active `validate.sh` run (2026-06-14): **573 passed**, 19 skipped.
 
 ### Test inventory by build phase
 

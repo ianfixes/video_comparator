@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 from video_comparator.__main__ import main, parse_startup_options
 
 
-@unittest.skip("requires-BP9")
 class TestCliParsing(unittest.TestCase):
     """Tests for CLI argument parsing semantics."""
 
@@ -50,7 +49,6 @@ class TestCliParsing(unittest.TestCase):
         self.assertTrue(on.script_repl)
 
 
-@unittest.skip("requires-BP9")
 class TestMainEntrypoint(unittest.TestCase):
     """Tests for main() wiring of CLI options to app startup."""
 
