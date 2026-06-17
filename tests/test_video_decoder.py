@@ -8,7 +8,7 @@ import numpy as np
 
 from video_comparator.decode.video_decoder import UnsupportedFormatError, VideoDecoder
 from video_comparator.media.video_metadata import VideoMetadata
-from video_comparator.sync.presentation_ticks import presentation_pts_ticks_from_seconds
+from video_comparator.sync.presentation_ticks import nominal_frame_period_pts_ticks, presentation_pts_ticks_from_seconds
 
 # Live normative fixtures (see tests/sample_data/README.md); bare ``.avi`` names are stale.
 _LIVE_SAMPLES = (
@@ -299,3 +299,32 @@ class TestVideoDecoderKDSBoundaries(unittest.TestCase):
             decoder._video_stream = MagicMock()
             with self.assertRaises(ValueError):
                 decoder.fill_kds(0)
+
+
+class TestVideoDecoderAvi640PresentationOrder(unittest.TestCase):
+    """Goal state (L decode): KDS output on real AVI is strict presentation PTS order."""
+
+    def setUp(self) -> None:
+        from tests.real_media_avi640 import avi640_metadata, require_avi640
+
+        require_avi640(self)
+        self.metadata = avi640_metadata()
+
+    def test_fill_kds_from_stream_start_yields_strictly_increasing_pts(self) -> None:
+        from tests.real_media_avi640 import assert_pts_keys_strictly_increasing
+
+        with VideoDecoder(self.metadata) as decoder:
+            pictures = decoder.fill_kds(1, start_pts=self.metadata.stream_start_pts)
+            keys = [picture.presentation_key for picture in pictures]
+            assert_pts_keys_strictly_increasing(self, keys)
+
+    def test_cover_anchor_relative_span_yields_strictly_increasing_pts(self) -> None:
+        from tests.real_media_avi640 import assert_pts_keys_strictly_increasing
+
+        step = nominal_frame_period_pts_ticks(self.metadata)
+        start = self.metadata.stream_start_pts
+        end = start + step * 12
+        with VideoDecoder(self.metadata) as decoder:
+            pictures = decoder.cover_pts_range(start, end)
+            keys = [picture.presentation_key for picture in pictures]
+            assert_pts_keys_strictly_increasing(self, keys)

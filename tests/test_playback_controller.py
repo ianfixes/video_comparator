@@ -1166,3 +1166,76 @@ class TestApplicationBP7Step(_LatticeStepFixture):
         self.assertTrue(str(result).startswith("OK:"))
         self.assertEqual(self.frame_cache_video1.request_committed.call_count, 2)
         self.assertEqual(self.frame_cache_video2.request_committed.call_count, 2)
+
+
+class TestPlaybackControllerAvi640LatticeStepGoalState(unittest.TestCase):
+    """Goal state (L2): lattice-led frame step on real AVI decoder + cache stacks."""
+
+    def setUp(self) -> None:
+        from tests.real_media_avi640 import avi640_metadata, require_avi640
+
+        require_avi640(self)
+        self.metadata = avi640_metadata()
+        self.timeline_controller = TimelineController(self.metadata, self.metadata)
+        self.decoder_video1 = VideoDecoder(self.metadata)
+        self.decoder_video2 = VideoDecoder(self.metadata)
+        self.frame_cache_video1 = FrameCache(max_memory_mb=100)
+        self.frame_cache_video2 = FrameCache(max_memory_mb=100)
+        self.error_handler = MagicMock(spec=ErrorHandler)
+        self.callbacks: list[tuple[FrameResult, FrameResult]] = []
+        self.controller = PlaybackController(
+            self.timeline_controller,
+            self.decoder_video1,
+            self.decoder_video2,
+            self.frame_cache_video1,
+            self.frame_cache_video2,
+            self.error_handler,
+            frame_callback=lambda r1, r2, *_: self.callbacks.append((r1, r2)),
+        )
+
+    def tearDown(self) -> None:
+        from tests.real_media_avi640 import close_stack
+
+        close_stack(self.decoder_video1, self.frame_cache_video1)
+        close_stack(self.decoder_video2, self.frame_cache_video2)
+
+    def test_deliver_at_timeline_zero_then_forward_steps_monotonic_keys_and_ordinals(self) -> None:
+        from tests.real_media_avi640 import assert_values_non_decreasing
+
+        self.controller.deliver_current()
+        self.assertTrue(self.callbacks)
+
+        keys = [self.callbacks[0][0].presentation_key]
+        ordinals = [self.callbacks[0][0].presentation_ordinal]
+        for _ in range(12):
+            self.controller.frame_step_forward()
+            self.assertTrue(self.callbacks)
+            r1, _ = self.callbacks[-1]
+            keys.append(r1.presentation_key)
+            ordinals.append(r1.presentation_ordinal)
+
+        assert_values_non_decreasing(self, keys, label="presentation_key")
+        assert_values_non_decreasing(self, ordinals, label="presentation_ordinal (overlay Frame: N)")
+
+    def test_forward_step_delivers_requested_lattice_neighbour_pts(self) -> None:
+        """Each forward step must paint the exact ``next_presentation_pts`` from the prior package."""
+        self.controller.deliver_current()
+        r1, _ = self.callbacks[-1]
+        expected = r1.next_presentation_pts
+        self.assertIsNotNone(expected)
+
+        self.controller.frame_step_forward()
+        delivered, _ = self.callbacks[-1]
+
+        self.assertEqual(delivered.presentation_key, expected)
+
+    def test_stream_open_overlay_ordinal_is_presentation_rank_not_insert_watermark(self) -> None:
+        """At T=0, Frame: N must index the delivered picture (~0), not a high prefetch ordinal."""
+        self.controller.deliver_current()
+        r1, _ = self.callbacks[-1]
+        self.assertEqual(r1.status, FrameRequestStatus.SUCCESS)
+        self.assertLess(
+            r1.presentation_ordinal,
+            16,
+            msg="stream-open ordinal should be a low presentation rank, not hundreds from insert order",
+        )

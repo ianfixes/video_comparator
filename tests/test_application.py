@@ -1071,3 +1071,92 @@ class TestApplicationBP8HappyPath(unittest.TestCase):
         cache1.request_preview.assert_called_once()
         cache1.request_committed.assert_not_called()
         cache1.start_background_prefetch.assert_not_called()
+
+
+class TestApplicationAvi640StepGoalState(unittest.TestCase):
+    """Goal state (L4): Application step dispatches real AVI stacks with monotonic overlay ordinals."""
+
+    def setUp(self) -> None:
+        from unittest.mock import MagicMock
+
+        from tests.real_media_avi640 import avi640_metadata, require_avi640
+        from video_comparator.cache.frame_cache import FrameCache
+        from video_comparator.cache.frame_result import FrameResult
+        from video_comparator.common.types import FrameRequestStatus
+        from video_comparator.decode.video_decoder import VideoDecoder
+        from video_comparator.errors.error_handler import ErrorHandler
+        from video_comparator.playback.playback_controller import PlaybackController
+
+        require_avi640(self)
+        self.settings_manager = MagicMock(spec=SettingsManager)
+        self.error_handler = MagicMock(spec=ErrorHandler)
+        self.metadata = avi640_metadata()
+        self.timeline_controller = TimelineController(self.metadata, self.metadata)
+        self.decoder_video1 = VideoDecoder(self.metadata)
+        self.decoder_video2 = VideoDecoder(self.metadata)
+        self.frame_cache_video1 = FrameCache(max_memory_mb=100)
+        self.frame_cache_video2 = FrameCache(max_memory_mb=100)
+        self.deliveries: list[tuple[FrameResult, FrameResult]] = []
+        self.playback_controller = PlaybackController(
+            self.timeline_controller,
+            self.decoder_video1,
+            self.decoder_video2,
+            self.frame_cache_video1,
+            self.frame_cache_video2,
+            self.error_handler,
+            frame_callback=lambda r1, r2, *_: self.deliveries.append((r1, r2)),
+        )
+        self.application = Application(
+            settings_manager=self.settings_manager,
+            error_handler=self.error_handler,
+        )
+        self.application.timeline_controller = self.timeline_controller
+        self.application.metadata_video1 = self.metadata
+        self.application.metadata_video2 = self.metadata
+        self.application.decoder_video1 = self.decoder_video1
+        self.application.decoder_video2 = self.decoder_video2
+        self.application.frame_cache_video1 = self.frame_cache_video1
+        self.application.frame_cache_video2 = self.frame_cache_video2
+        self.application.playback_controller = self.playback_controller
+        self.application.control_panel = MagicMock()
+        self.application.control_panel.timeline_slider = MagicMock()
+
+    def tearDown(self) -> None:
+        from tests.real_media_avi640 import close_stack
+
+        close_stack(self.decoder_video1, self.frame_cache_video1)
+        close_stack(self.decoder_video2, self.frame_cache_video2)
+
+    def test_execute_step_from_timeline_zero_monotonic_v1_keys_and_ordinals(self) -> None:
+        from tests.real_media_avi640 import assert_values_non_decreasing
+        from video_comparator.common.types import FrameRequestStatus
+
+        self.playback_controller.deliver_current()
+        self.assertTrue(self.deliveries)
+
+        keys = [self.deliveries[0][0].presentation_key]
+        ordinals = [self.deliveries[0][0].presentation_ordinal]
+        for _ in range(12):
+            result = self.application.execute_script_command("step 1")
+            self.assertTrue(str(result).startswith("OK:"), msg=str(result))
+            self.assertTrue(self.deliveries)
+            r1, _ = self.deliveries[-1]
+            self.assertEqual(r1.status, FrameRequestStatus.SUCCESS)
+            keys.append(r1.presentation_key)
+            ordinals.append(r1.presentation_ordinal)
+
+        assert_values_non_decreasing(self, keys, label="presentation_key")
+        assert_values_non_decreasing(self, ordinals, label="presentation_ordinal (pane Frame: N)")
+
+    def test_stream_open_delivery_ordinal_is_low_presentation_rank(self) -> None:
+        """REPL/load path at T=0 must not surface a stale high insert ordinal in the delivery package."""
+        from video_comparator.common.types import FrameRequestStatus
+
+        self.playback_controller.deliver_current()
+        r1, _ = self.deliveries[-1]
+        self.assertEqual(r1.status, FrameRequestStatus.SUCCESS)
+        self.assertLess(
+            r1.presentation_ordinal,
+            16,
+            msg="stream-open Frame: N should be a low presentation rank on identical CFR pair",
+        )

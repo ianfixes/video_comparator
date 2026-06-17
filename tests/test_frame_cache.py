@@ -557,3 +557,120 @@ class TestTimelineStartCommittedContract(unittest.TestCase):
             decoder.close()
             if cache is not None:
                 cache.close()
+
+
+class TestFrameCachePresentationOrdinalGoalState(unittest.TestCase):
+    """Goal state (L3): presentation_ordinal ranks by PTS; lattice_target returns exact neighbour."""
+
+    def test_out_of_order_put_ordinals_increase_with_presentation_pts(self) -> None:
+        """Ordinal is a presentation-order index, not a global insert counter."""
+        cache = FrameCache(max_memory_mb=10)
+        insert_order = [100, 104, 102, 101, 103]
+        for fill, pts in enumerate(insert_order):
+            cache.put(pts, np.full((2, 2, 3), fill, dtype=np.uint8))
+
+        ordinals_by_pts: dict[int, int] = {}
+        for pts in insert_order:
+            entry = cache._cache_entry_for_presentation_key(pts)
+            assert entry is not None
+            ordinals_by_pts[pts] = entry.presentation_ordinal
+
+        sorted_pts = sorted(insert_order)
+        for earlier, later in zip(sorted_pts, sorted_pts[1:]):
+            self.assertLess(
+                ordinals_by_pts[earlier],
+                ordinals_by_pts[later],
+                msg=f"ordinal must increase with PTS; ordinals={ordinals_by_pts!r}",
+            )
+
+    def test_lattice_target_after_refill_returns_exact_key_not_floor(self) -> None:
+        """Frame-step neighbour PTS must be delivered exactly after KDS refill."""
+        cache = FrameCache(max_memory_mb=10)
+        decoder = MagicMock(spec=VideoDecoder)
+        decoder.metadata = MagicMock(stream_start_pts=0)
+        pictures = [
+            DecodedPicture(100, np.zeros((2, 2, 3), dtype=np.uint8)),
+            DecodedPicture(104, np.ones((2, 2, 3), dtype=np.uint8)),
+            DecodedPicture(102, np.full((2, 2, 3), 2, dtype=np.uint8)),
+            DecodedPicture(101, np.full((2, 2, 3), 3, dtype=np.uint8)),
+            DecodedPicture(103, np.full((2, 2, 3), 4, dtype=np.uint8)),
+        ]
+        decoder.fill_kds.return_value = pictures
+        decoder.has_more_kds.return_value = False
+        decoder.next_kds_start_pts.return_value = None
+        cache.attach_decoder(decoder)
+
+        cache.request_committed(100)
+        with cache._lock:
+            cache._cache.pop(101)
+            cache._access_order.pop(101, None)
+            cache._frame_sizes.pop(101, None)
+
+        result = cache.request_committed(101, lattice_target=True)
+
+        self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
+        self.assertEqual(result.presentation_key, 101)
+
+
+class TestFrameCacheAvi640GoalState(unittest.TestCase):
+    """Goal state (L3) on ``file_example_AVI_640_800kB.avi``."""
+
+    def setUp(self) -> None:
+        from tests.real_media_avi640 import open_avi640_stack, require_avi640
+
+        require_avi640(self)
+        self.metadata, self.decoder, self.cache = open_avi640_stack()
+
+    def tearDown(self) -> None:
+        from tests.real_media_avi640 import close_stack
+
+        close_stack(self.decoder, self.cache)
+
+    def test_lattice_target_delivers_exact_neighbour_pts_after_forced_miss(self) -> None:
+        start = self.cache.request_committed(self.metadata.stream_start_pts)
+        target = start.next_presentation_pts
+        self.assertIsNotNone(target)
+        assert target is not None
+        with self.cache._lock:
+            self.cache._cache.pop(target)
+            self.cache._access_order.pop(target, None)
+            self.cache._frame_sizes.pop(target, None)
+
+        result = self.cache.request_committed(target, lattice_target=True)
+
+        self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
+        self.assertEqual(result.presentation_key, target)
+
+    def test_forward_lattice_walk_keys_and_ordinals_non_decreasing(self) -> None:
+        from tests.real_media_avi640 import assert_values_non_decreasing, walk_forward_lattice
+
+        results = walk_forward_lattice(self.cache, self.metadata.stream_start_pts, 16)
+        self.assertGreaterEqual(len(results), 3, msg="expected several lattice neighbours from stream open")
+
+        keys = [result.presentation_key for result in results]
+        ordinals = [result.presentation_ordinal for result in results]
+        assert_values_non_decreasing(self, keys, label="presentation_key")
+        assert_values_non_decreasing(self, ordinals, label="presentation_ordinal")
+
+    def test_prefetch_then_forward_lattice_ordinals_non_decreasing(self) -> None:
+        """Prefetch must not assign ordinals that make forward lattice steps jump backward."""
+        from tests.real_media_avi640 import assert_values_non_decreasing, walk_forward_lattice
+        from video_comparator.sync.presentation_ticks import nominal_frame_period_pts_ticks
+
+        step = nominal_frame_period_pts_ticks(self.metadata)
+        start = self.cache.request_committed(self.metadata.stream_start_pts)
+        strategy = PowerOfTwoPrefillStrategy(
+            anchor_pts=start.presentation_key,
+            nominal_frame_period_pts=step,
+            mode=PrefillMode.FORWARD,
+            next_pts=start.next_presentation_pts,
+        )
+        self.cache.prefetch_ranges(strategy, self.decoder)
+
+        results = walk_forward_lattice(self.cache, start.presentation_key, 16)
+        self.assertGreaterEqual(len(results), 3)
+
+        keys = [result.presentation_key for result in results]
+        ordinals = [result.presentation_ordinal for result in results]
+        assert_values_non_decreasing(self, keys, label="presentation_key after prefetch")
+        assert_values_non_decreasing(self, ordinals, label="presentation_ordinal after prefetch")

@@ -2,7 +2,7 @@
 
 **Goal state vs tree:** **Specification.md** and **Architecture.md** describe normative behaviour (KDS decode, `request_committed` / `request_preview`, `deliver_at_targets`, per-pane play/step paint). After Phase 0 purge, **legacy APIs are gone**. Tests for build phases not yet gated are skipped with `@unittest.skip("requires-BPn")` per **[TODO.md](../TODO.md)** *Linear Development Contract*.
 
-**Active unit tests (default `validate.sh`):** Through **BP4** — `test_video_decoder.py`, `test_frame_cache.py`, `test_prefill_strategy.py`, `test_presentation_ticks.py`, `test_frame_result.py`, foundation tests (BP1), plus `test_reference_frames_ffmpeg.py` (PNG generation; pixel compare still skipped). **BP6+** — `test_playback_controller.py` (partial). Un-skip tests when that BP's gate passes in TODO.md.
+**Active unit tests (default `validate.sh`):** Through **BP4** — `test_video_decoder.py`, `test_frame_cache.py`, `test_prefill_strategy.py`, `test_presentation_ticks.py`, `test_frame_result.py`, foundation tests (BP1). **BP6+** — `test_playback_controller.py` (partial). Picture-correctness on real AVI: `test_avi640_picture_correctness.py` (PyAV presentation-order reference). Un-skip tests when that BP's gate passes in TODO.md.
 
 ## GUI integration (MT TestSuite)
 
@@ -40,9 +40,10 @@ Examples:
 - `RUN_GUI_INTEGRATION=1 poetry run pytest tests/test_manual_suite_integration.py::TestManualSuiteSyncIntegration -v`
 - `RUN_GUI_INTEGRATION=1 poetry run pytest tests/test_manual_suite_integration.py::TestManualSuitePlaybackRate -v`
 
-## FFmpeg reference frames (decode cross-check)
+## PyAV presentation-order reference (picture correctness)
 
-- `tests/test_reference_frames_ffmpeg.py` — KDS walk vs `ffmpeg` PNG output (**active** for PNG generation; strict pixel compare skipped — known YUV→RGB brightness delta).
+- `tests/test_avi640_picture_correctness.py` — pipeline layers compared against an independent `container.decode` walk (`tests/real_media_avi640.py`). Exact `np.array_equal` on RGB rasters; no ffmpeg dependency.
+- `tests/test_raster_matching.py` — synthetic unit tests for raster diff / greedy / brute-force matching helpers (no media files).
 
 ## Unit tests
 

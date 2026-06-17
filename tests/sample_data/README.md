@@ -29,5 +29,3 @@ Referenced by tests for:
 - Frame decoding (`VideoDecoder`)
 - Frame-accurate seeking
 - GUI integration / manual suite (`tests/manual_suite/TestSuite.md`)
-
-Reference PNG outputs (when generated): `tests/sample_data/reference_frames/<video_stem>/`.
