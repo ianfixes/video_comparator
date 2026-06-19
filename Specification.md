@@ -125,7 +125,7 @@ Implementation shall separate three concepts end-to-end (see **Architecture.md**
 - **Independent cadence (playback / step):** Each pane may repeat or advance `presentation_key` on its own schedule; video 2 may paint between video 1 updates (and vice versa).
 - **Delivery mode** controls decode depth: keyframes-only drag (`seek_to_keyframe` only, no `fill_kds`, prefill off) vs committed (`fill_kds` as needed). Committed selection is always last cached PTS ≤ target after fill when needed.
 
-**Unlike frame rates (display):** When a stream’s target PTS does not advance past the last committed picture, that pane **repeats**; when only the other stream’s target advances, **that** pane may update **without** the other pane changing. Each pane overlay reflects **that pane’s delivered picture** (`presentation_time_seconds`, `presentation_ordinal`, `presentation_key`) — not the other pane’s index and not master-clock intent alone.
+**Unlike frame rates (display):** When a stream’s target PTS does not advance past the last committed picture, that pane **repeats**; when only the other stream’s target advances, **that** pane may update **without** the other pane changing. Each pane overlay reflects **that pane’s delivered picture** (`presentation_time_seconds`, `presentation_key` — pane `Frame: N` is the PTS ticks of the delivered picture) — not the other pane’s index and not master-clock intent alone.
 
 ---
 
@@ -280,7 +280,7 @@ Implementation shall separate three concepts end-to-end (see **Architecture.md**
       | `seek-absolute` | float ≥ 0 (seconds) | **Committed** seek: set master **T** to absolute time; same committed path as slider release / ±10 s seek |
 
     - Blank lines and lines starting with `#` are ignored. Each non-ignored line yields either **`OK:`** or **`ERR:`** on stdout (response shapes in Architecture.md *Script REPL*). Timed **`play`** defers its final **`OK:`** until playback auto-pauses; additional stdin lines are queued until then. There is **no** REPL `pause` verb — use **`play <seconds>`** for bounded playback that auto-pauses when the duration elapses.
-    - **Immediate `OK:` one-liner:** `intent_T=<seconds>` = master comparison intent **T**; `committed_f1` / `committed_f2` = pane overlay **Frame:** values (`presentation_ordinal` from the committed delivery package); `sync` = **Δ** in **video 1** frame-equivalent units; `state` = playback state.
+    - **Immediate `OK:` one-liner:** `intent_T=<seconds>` = master comparison intent **T**; `committed_f1` / `committed_f2` = pane overlay **Frame:** values (`presentation_key` / PTS ticks from the committed delivery package); `sync` = **Δ** in **video 1** frame-equivalent units; `state` = playback state.
     - **`info`** responses are multiline and end with `playback_state=STOPPED|PAUSED|PLAYING`. They are the authoritative checkpoint format for automated QA (field list in Architecture.md *Script REPL*). `timeline_slider_ms` / timeline label = **intent** **T**; `video1:` / `video2:` lines = **committed** pane overlays.
     - Motion commands require at least one loaded video. **`info`** and **`quit`** do not.
     - Automated integration suites use `RUN_GUI_INTEGRATION=1`, wait for `[repl] ready`, and honor the stdout markers documented in Architecture.md *Script REPL* (*Integration protocol markers*).

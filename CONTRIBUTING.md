@@ -173,7 +173,7 @@ Readiness line: `[repl] ready (commands: …)`. Blank lines and `#` comments are
 
 #### Responses
 
-- Immediate success: `OK: intent_T=<seconds> committed_f1=<frame> committed_f2=<frame> sync=<frames> state=<PLAYING|PAUSED|STOPPED>` (`intent_T` = master **T**; `committed_f*` = pane overlay **Frame:** / `presentation_ordinal` from the committed delivery package)
+- Immediate success: `OK: intent_T=<seconds> committed_f1=<frame> committed_f2=<frame> sync=<frames> state=<PLAYING|PAUSED|STOPPED>` (`intent_T` = master **T**; `committed_f*` = pane overlay **Frame:** / `presentation_key` PTS ticks from the committed delivery package)
 - Error: `ERR: <message>`
 - `info`: multiline block starting with `OK:`; ends with `playback_state=…` — field list in **Architecture.md** *Script REPL* and **Specification.md** §14 (`timeline_slider_ms` / `timeline_label` = intent **T**; `video1:` / `video2:` = committed pane overlays). Procedural examples: [tests/manual_suite/TestSuite.md](tests/manual_suite/TestSuite.md) §1.6 (non-normative).
 - Timed `play`: final `OK:` (and optional `VC_PLAY_PERF …` JSON line) prints when auto-pause completes; stdin lines sent during play are **queued** and run afterward

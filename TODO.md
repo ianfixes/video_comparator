@@ -161,22 +161,22 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 - [x] **`start_background_prefetch(strategy, decoder)`** — threaded wrapper; skips when a burst is in flight
 - [x] **`request_*` preempts** background range fill at decode boundaries (`cancel_prefetch` at start of `request_committed` / `request_preview`; tests in `test_frame_cache.py`)
 - [x] Every success sets `prev_presentation_pts` / `next_presentation_pts` from cache lattice on delivery package
-- [x] **`presentation_ordinal`** assigned on insert; included on every delivery package
+- [x] **`presentation_key`** on every delivery package; pane `Frame:` shows delivered PTS ticks
 - [x] **Backward navigation:** cache-only read when lattice populated; lattice miss refills via `fill_kds` (`lattice_target=True` on frame step — `test_backward_lattice_miss_refills_missing_presentation_key`)
 - [x] **Eviction:** protect keys in active ranges + playhead KDS; capacity floor ≥ **1.5×** (target **2×**) largest GOP picture count; LRU for surplus (`test_protected_presentation_keys_survive_lru_before_unprotected`, `test_capacity_floor_tracks_largest_gop`)
 - [x] **Two decoders, two caches:** separate `VideoDecoder` + `FrameCache` per pane even when both open the same file path (Spec § independent decode)
-- [x] **Integration:** `test_reference_frames_ffmpeg.py` — KDS presentation walk vs `ffmpeg` PNG export (`test_generating_first_n_presentation_frames_for_manual_inspection`); pixel-compare test remains skipped (known YUV→RGB brightness delta)
+- [x] **Integration:** `test_avi640_picture_correctness.py` — pipeline layers vs independent PyAV `container.decode` presentation-order reference (exact RGB match)
 - [x] **FrameCache errors:** `InvalidPresentationKeyError` / `CacheCapacityError` surfaced via L2 `PlaybackController._request_stream` → `ErrorHandler` (`test_cache_presentation_key_error_routes_to_error_handler`)
 - [x] **Stream anchor shim:** at `target_pts == stream_start_pts`, synthesize cache entry when first segment has no floor (`_maybe_insert_stream_anchor_shim`; committed + preview; `test_anchor_shim_synthesizes_at_stream_start_pts`, `TestTimelineStartCommittedContract`)
 
 **FrameResult delivery package:**
 
 - [x] Base `FrameResult` with `presentation_key`, `resolved_presentation_time_seconds`, status, pixels
-- [x] `presentation_ordinal`, `prev_presentation_pts`, `next_presentation_pts` on every success package
+- [x] `presentation_key`, `prev_presentation_pts`, `next_presentation_pts` on every success package
 
 ### Gate
 
-- **Tests:** `tests/test_frame_cache.py`, `tests/test_frame_result.py`, `tests/test_reference_frames_ffmpeg.py` (PNG generation)
+- **Tests:** `tests/test_frame_cache.py`, `tests/test_frame_result.py`, `tests/test_avi640_picture_correctness.py` (PyAV reference)
 - **Skip unlock:** tests tagged `requires-BP3` become active
 - **Command:** `./validate.sh`
 
@@ -343,7 +343,7 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 
 - [x] Pane overlays (`Time:` / `Frame:`) from delivery package via `PlaybackController._overlay_from_package` → `Application._apply_frames_to_panes` → `VideoPane.set_playback_info`
 - [x] Video 2 overlay uses its resolved instant (**T + Δ**) — per-stream package metadata on paint (not video 1 **T** alone)
-- [x] `VideoPane.set_playback_info` docstring: both arguments from committed picture (`presentation_ordinal`, resolved time seconds)
+- [x] `VideoPane.set_playback_info` docstring: time and PTS key from committed picture (`presentation_key`, resolved time seconds)
 
 **Timeline slider and scrub lifecycle:**
 
@@ -558,7 +558,7 @@ Each module: unit tests for public API and error paths; mock wxPython/PyAV per p
 | `tests/test_error_handler.py`, `tests/test_error_dialog.py` | BP1 | Errors |
 | `tests/test_video_decoder.py` | BP2 | KDS decoder **active** |
 | `tests/test_frame_cache.py` | BP3 | KDS cache **active** |
-| `tests/test_reference_frames_ffmpeg.py` | BP3 | FFmpeg cross-check **active** (PNG gen) |
+| `tests/test_avi640_picture_correctness.py` | BP3+ | PyAV presentation-order picture correctness |
 | `tests/test_prefill_strategy.py`, `tests/test_presentation_ticks.py` | BP4 | Prefill + `PtsRange` **active** |
 | `tests/test_timeline_ticks.py`, `tests/test_timeline_controller.py` | BP5 | Clock + scheduling |
 | `tests/test_playback_controller.py` | BP6–BP7 | Delivery **active** (BP7 adds step goal cases) |

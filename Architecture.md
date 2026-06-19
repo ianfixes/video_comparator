@@ -157,7 +157,7 @@ Video 2 never uses video 1’s `next`/`prev` PTS directly — only **T + Δ** in
 | Surface | Source | Notes |
 |---------|--------|--------|
 | Video pane bitmap | Package `frame` / pixels | |
-| Pane `Time` / `Frame` | Package only — `presentation_time_seconds`, `presentation_ordinal`, `presentation_key` of **the bitmap on screen** (not intent **T**) | |
+| Pane `Time` / `Frame` | Package only — `presentation_time_seconds` and `presentation_key` (PTS ticks) of **the bitmap on screen** (not intent **T**). Pane `Frame: N` = delivered `presentation_key`. | |
 | Timeline slider position | Intent **T** (ticks ↔ float seconds at boundary) | May lead panes during play |
 | Control-panel timeline label | Intent **T** in seconds only | Not pane CFR at stale instant |
 | Sync offset display | **Δ** | Paused **Δ** change → seek-style `deliver_at_targets` (committed); **V2 pane must update** |
@@ -305,9 +305,8 @@ For each loaded stream at current (**T**, **Δ**):
 | Field | Source |
 |-------|--------|
 | `pixels` | Decoded RGB buffer |
-| `presentation_key` | PTS ticks of delivered picture (`int(frame.pts)`) |
+| `presentation_key` | PTS ticks of delivered picture (`int(frame.pts)`); pane `Frame: N` shows this value |
 | `presentation_time_seconds` | Anchor-relative time of delivered picture |
-| `presentation_ordinal` | Decoder presentation ordinal (optional; for “Frame: N” when desired) |
 | `prev_presentation_pts` | Greatest cached PTS **strictly less** than delivered key (`None` if none) — from cache lattice |
 | `next_presentation_pts` | Least cached PTS **strictly greater** than delivered key (`None` if none / not yet decoded) |
 | `scheduled_target_pts` | Layer 1 target (for diagnostics; may differ when stream lattice is sparse) |
@@ -372,7 +371,7 @@ See *Keyframe-delimited sequence (KDS) decode model* for decoder primitives, req
 | UI element | Displays |
 |------------|----------|
 | Video pane bitmap | `PaneSnapshot.pixels` |
-| Video pane overlay (`Time` / `Frame`) | **Displayed picture only** — `presentation_time_seconds`, `presentation_ordinal`, and PTS identity from the last delivery package (never intent **T** alone) |
+| Video pane overlay (`Time` / `Frame`) | **Displayed picture only** — `presentation_time_seconds` and `presentation_key` (PTS ticks; pane `Frame: N`) from the last delivery package (never intent **T** alone) |
 | Timeline slider + position label | **Intent** — **T** in seconds only |
 | Sync offset controls | **Δ** |
 
@@ -725,7 +724,7 @@ Motion commands require ≥1 loaded video. `info` and `quit` always work.
 | Pattern | When | Content |
 |---------|------|---------|
 | `OK: (ignored)` | Blank / comment line | — |
-| `OK: intent_T=… committed_f1=… committed_f2=… sync=… state=…` | Immediate command success | **intent** **T** (seconds); **committed_f1** / **committed_f2** = pane overlay **Frame:** line (`presentation_ordinal` from the committed delivery package); sync **Δ**; playback state |
+| `OK: intent_T=… committed_f1=… committed_f2=… sync=… state=…` | Immediate command success | **intent** **T** (seconds); **committed_f1** / **committed_f2** = pane overlay **Frame:** line (`presentation_key` / PTS ticks from the committed delivery package); sync **Δ**; playback state |
 | `ERR: …` | Parse / handler / no-video errors | Single line |
 | `OK:` + multiline block | `info` | See below; ends with `playback_state=PLAYING\|PAUSED\|STOPPED` |
 | `OK: …` then `VC_PLAY_PERF …` | Timed `play` completed | Second line is JSON performance log (prefix `VC_PLAY_PERF `) |
@@ -829,9 +828,8 @@ Navigation does **not** call `invalidate()`. Stop refresh at **T** = 0 may be a 
 
 **Legacy:** older code used a CFR `frame_number` field for scheduling and overlays. The target package is **PTS-keyed** only (`presentation_key`); do not use `frame_number` as scheduling authority.
 
-- `presentation_key` — delivered picture PTS ticks
+- `presentation_key` — delivered picture PTS ticks; pane `Frame: N` and REPL `committed_f*` show this value
 - `presentation_time_seconds` — overlay time from delivered PTS / time_base
-- `presentation_ordinal` — optional decoder ordinal for “Frame: N” (from delivered picture, not **T**)
 - `prev_presentation_pts: Optional[int]` — greatest cached PTS &lt; `presentation_key` (lattice-led step / backward prefill)
 - `next_presentation_pts: Optional[int]` — least cached PTS &gt; `presentation_key` (lattice-led step / forward prefill)
 - `frame: Optional[np.ndarray]`
