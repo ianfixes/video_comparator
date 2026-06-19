@@ -331,6 +331,17 @@ class TestVideoDecoderAvi640PresentationOrder(unittest.TestCase):
                     reference_frames=reference_frames,
                 )
 
+    def test_fill_kds_returned_pictures_remain_stable_after_batch(self) -> None:
+        """Each ``DecodedPicture`` must keep its raster after the full KDS batch returns."""
+        import numpy as np
+
+        with VideoDecoder(self.metadata) as decoder:
+            pictures = decoder.fill_kds(1, start_pts=self.metadata.stream_start_pts)
+            self.assertGreaterEqual(len(pictures), 4)
+            snapshots = [picture.frame.copy() for picture in pictures[:4]]
+            for picture, expected in zip(pictures[:4], snapshots):
+                np.testing.assert_array_equal(picture.frame, expected)
+
     def test_cover_pts_range_preserves_presentation_order_within_span(self) -> None:
         from tests.real_media_avi640 import decode_first_kds_pictures
 

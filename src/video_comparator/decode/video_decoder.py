@@ -118,9 +118,12 @@ class VideoDecoder:
     def _decoded_picture_from_frame(self, frame: Any) -> DecodedPicture:
         """Build a :class:`DecodedPicture` (RGB raster + PTS identity) from a PyAV frame."""
         pres_key = self._presentation_key_from_frame(frame)
+        # Copy: ``to_ndarray`` may alias PyAV's reusable decode buffer; later pictures in the
+        # same ``fill_kds`` walk would otherwise overwrite earlier ``DecodedPicture`` rasters.
+        rgb = np.ascontiguousarray(frame.to_ndarray(format="rgb24")).copy()
         return DecodedPicture(
             presentation_key=pres_key,
-            frame=cast(np.ndarray, frame.to_ndarray(format="rgb24")),
+            frame=rgb,
             presentation_time_seconds=self._presentation_seconds_from_pts(pres_key),
         )
 

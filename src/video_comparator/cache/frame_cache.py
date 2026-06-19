@@ -112,6 +112,7 @@ class FrameCache:
         self._decoder: Optional[VideoDecoder] = None
         self._largest_gop_pictures: int = 0
         self._prefetch_thread: Optional[threading.Thread] = None
+        self._insert_batch_depth: int = 0
 
     def get(self, presentation_key: int) -> Optional[np.ndarray]:
         """Retrieve a frame by presentation key (thread-safe). Returns a copy, or None on miss."""
@@ -136,7 +137,8 @@ class FrameCache:
                 return
 
             stored = frame.copy()
-            self._evict_if_needed(stored)
+            if self._insert_batch_depth == 0:
+                self._evict_if_needed(stored)
             self._cache[presentation_key] = _CacheEntry(
                 frame=stored,
                 presentation_time_seconds=presentation_time_seconds,
@@ -192,9 +194,11 @@ class FrameCache:
         if floor_key is not None:
             return self._committed_frame_result(floor_key, metadata)
 
+        first_fill_pictures: List[DecodedPicture] = []
         try:
             with self._decoder_lock:
                 pictures = decoder.fill_kds(1, start_pts=target_pts_ticks)
+                first_fill_pictures.extend(pictures)
                 self._insert_kds_pictures(pictures)
                 # Defensive: if the target lies beyond this KDS (next keyframe <= target), keep filling.
                 while (
@@ -207,6 +211,7 @@ class FrameCache:
                     if max_cached_key is not None and max_cached_key >= target_pts_ticks:
                         break
                     pictures = decoder.fill_kds(1)
+                    first_fill_pictures.extend(pictures)
                     self._insert_kds_pictures(pictures)
         except SeekError as e:
             return self._error_result(target_pts_ticks, FrameRequestStatus.SEEK_ERROR, e)
@@ -215,7 +220,19 @@ class FrameCache:
 
         floor = self._best_cached_presentation_key_at_or_before(target_pts_ticks)
         if floor is None:
-            self._maybe_insert_stream_anchor_shim(target_pts_ticks, metadata)
+            if (
+                target_pts_ticks == metadata.stream_start_pts
+                and first_fill_pictures
+                and not self.has_presentation_key(metadata.stream_start_pts)
+            ):
+                anchor_picture = first_fill_pictures[0]
+                self.put(
+                    metadata.stream_start_pts,
+                    anchor_picture.frame,
+                    presentation_time_seconds=0.0,
+                )
+            else:
+                self._maybe_insert_stream_anchor_shim(target_pts_ticks, metadata)
             floor = self._best_cached_presentation_key_at_or_before(target_pts_ticks)
         if floor is None:
             return self._error_result(
@@ -357,10 +374,39 @@ class FrameCache:
 
     def _insert_kds_pictures(self, pictures: List[DecodedPicture], *, single_kds: bool = True) -> None:
         """Insert decoded pictures; track largest single-KDS picture count for the capacity floor."""
-        for picture in pictures:
-            self._insert_decoded_picture(picture)
-        if single_kds and pictures:
-            self._largest_gop_pictures = max(self._largest_gop_pictures, len(pictures))
+        if not pictures:
+            return
+        batch_keys = [picture.presentation_key for picture in pictures]
+        self._insert_batch_depth += 1
+        try:
+            for picture in pictures:
+                self._insert_decoded_picture(picture)
+            if single_kds:
+                self._largest_gop_pictures = max(self._largest_gop_pictures, len(pictures))
+            self._merge_protected_presentation_keys(batch_keys)
+        finally:
+            self._insert_batch_depth -= 1
+            if self._insert_batch_depth == 0:
+                self._evict_to_capacity()
+
+    def _merge_protected_presentation_keys(self, keys: List[int]) -> None:
+        """Extend the protected key set (KDS burst retention until playhead/strategy replaces it)."""
+        with self._lock:
+            for key in keys:
+                if key not in self._protected_presentation_keys_set:
+                    self._protected_presentation_keys.append(key)
+                    self._protected_presentation_keys_set.add(key)
+
+    def _evict_to_capacity(self) -> None:
+        """Evict LRU entries until usage is within ``max_memory_bytes`` (must be called with lock not held)."""
+        with self._lock:
+            while self._current_memory_bytes > self.max_memory_bytes:
+                oldest_presentation_key = self._find_evictable_presentation_key()
+                if oldest_presentation_key is None:
+                    oldest_presentation_key = self._find_lowest_priority_protected_presentation_key()
+                    if oldest_presentation_key is None:
+                        break
+                self._remove_cached_frame(oldest_presentation_key)
 
     def _committed_frame_result(self, floor_key: int, metadata: VideoMetadata) -> FrameResult:
         entry = self._cache_entry_for_presentation_key(floor_key)

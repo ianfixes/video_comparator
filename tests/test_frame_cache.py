@@ -616,6 +616,28 @@ class TestFrameCacheAvi640GoalState(unittest.TestCase):
 
         close_stack(self.decoder, self.cache)
 
+    def test_stream_open_inserts_low_pts_from_first_kds_fill(self) -> None:
+        """Stream-open fill must retain early lattice PTS keys (not evicted mid-GOP)."""
+        from video_comparator.decode.video_decoder import VideoDecoder
+
+        fresh = VideoDecoder(self.metadata)
+        try:
+            first_kds = fresh.fill_kds(1, start_pts=self.metadata.stream_start_pts)
+        finally:
+            fresh.close()
+
+        self.cache.request_committed(self.metadata.stream_start_pts)
+        cached = set(self.cache.cached_presentation_keys())
+        for picture in first_kds[:16]:
+            self.assertIn(
+                picture.presentation_key,
+                cached,
+                msg=(
+                    f"missing PTS {picture.presentation_key} after stream-open fill; "
+                    f"stream_start_pts={self.metadata.stream_start_pts}"
+                ),
+            )
+
     def test_lattice_target_delivers_exact_neighbour_pts_after_forced_miss(self) -> None:
         start = self.cache.request_committed(self.metadata.stream_start_pts)
         target = start.next_presentation_pts
