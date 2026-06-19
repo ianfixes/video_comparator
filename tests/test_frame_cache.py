@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 
+from tests.timelimit import TimeoutSignal
 from video_comparator.cache.frame_cache import CacheCapacityError, FrameCache, InvalidPresentationKeyError
 from video_comparator.cache.prefill_strategy import PowerOfTwoPrefillStrategy, PrefillMode, PrefillStrategy
 from video_comparator.common.types import FrameRequestStatus
@@ -49,14 +50,17 @@ class TestFrameCache(unittest.TestCase):
         frame = np.zeros((100, 100, 3), dtype=np.uint8)
         frame_bytes = frame.nbytes
 
-        frame_cache.put(100, frame)
+        with TimeoutSignal(1, "put: 100"):
+            frame_cache.put(100, frame)
         self.assertEqual(frame_cache.cache_size(), frame_bytes)
 
-        frame_cache.put(200, frame)
+        with TimeoutSignal(1, "put: 200"):
+            frame_cache.put(200, frame)
         self.assertEqual(frame_cache.cache_size(), frame_bytes * 2)
 
         for idx in range(2, 80):
-            frame_cache.put(300 + idx, frame)
+            with TimeoutSignal(1, f"put: 300 + {idx}"):
+                frame_cache.put(300 + idx, frame)
 
         self.assertLessEqual(frame_cache.cache_size(), frame_cache.max_memory_bytes)
 
@@ -66,10 +70,13 @@ class TestFrameCache(unittest.TestCase):
         frame = np.zeros((90, 90, 3), dtype=np.uint8)
         frame_cache._protected_presentation_keys = [100, 200]
         frame_cache._protected_presentation_keys_set = {100, 200}
-        frame_cache.put(100, frame)
-        frame_cache.put(200, frame)
+        with TimeoutSignal(1, "put: 100"):
+            frame_cache.put(100, frame)
+        with TimeoutSignal(1, "put: 200"):
+            frame_cache.put(200, frame)
         for surplus_key in range(300, 380):
-            frame_cache.put(surplus_key, frame)
+            with TimeoutSignal(1, f"put: {surplus_key}"):
+                frame_cache.put(surplus_key, frame)
         self.assertTrue(frame_cache.has_presentation_key(100))
         self.assertTrue(frame_cache.has_presentation_key(200))
         self.assertFalse(frame_cache.has_presentation_key(300))
@@ -313,7 +320,8 @@ class TestFrameCacheKDSRequests(unittest.TestCase):
         decoder = self._committed_decoder()
         cache.attach_decoder(decoder)
 
-        cache.request_committed(2)
+        with TimeoutSignal(1, "request_committed: 2"):
+            cache.request_committed(2)
         with cache._lock:
             cache._cache.pop(1, None)
             cache._access_order.pop(1, None)
@@ -418,7 +426,9 @@ class TestFrameCachePrefetchIntegration(unittest.TestCase):
 
     def _segment_decoder(self) -> MagicMock:
         decoder = MagicMock(spec=VideoDecoder)
-        decoder.metadata = MagicMock(total_frames=100, time_base=0.001, stream_start_pts=0, fps=30.0, duration=10.0)
+        decoder.metadata = MagicMock(
+            total_frames=100, time_base=1.0 / 30.0, stream_start_pts=0, fps=30.0, duration=10.0
+        )
         decoder.cover_pts_range.side_effect = lambda start, end: [self._picture(start)]
         return decoder
 

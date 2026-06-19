@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import wx
 
+from tests.timelimit import TimeoutSignal
 from video_comparator.app.application import Application
 from video_comparator.common.types import PlaybackDirection, PlaybackState
 from video_comparator.config.settings_manager import SettingsManager
@@ -1129,13 +1130,14 @@ class TestApplicationAvi640StepGoalState(unittest.TestCase):
         from tests.real_media_avi640 import assert_values_non_decreasing
         from video_comparator.common.types import FrameRequestStatus
 
-        self.playback_controller.deliver_current()
+        with TimeoutSignal(5, "deliver_current"):
+            self.playback_controller.deliver_current()
         self.assertTrue(self.deliveries)
-
         keys = [self.deliveries[0][0].presentation_key]
         for _ in range(12):
-            result = self.application.execute_script_command("step 1")
-            self.assertTrue(str(result).startswith("OK:"), msg=str(result))
+            with TimeoutSignal(5, "execute_script_command: step 1"):
+                result = self.application.execute_script_command("step 1")
+                self.assertTrue(str(result).startswith("OK:"), msg=str(result))
             self.assertTrue(self.deliveries)
             r1, _ = self.deliveries[-1]
             self.assertEqual(r1.status, FrameRequestStatus.SUCCESS)
@@ -1147,7 +1149,8 @@ class TestApplicationAvi640StepGoalState(unittest.TestCase):
         """REPL/load path at T=0 must not surface a stale high prefetch PTS in the delivery package."""
         from video_comparator.common.types import FrameRequestStatus
 
-        self.playback_controller.deliver_current()
+        with TimeoutSignal(5, "deliver_current"):
+            self.playback_controller.deliver_current()
         r1, _ = self.deliveries[-1]
         self.assertEqual(r1.status, FrameRequestStatus.SUCCESS)
         self.assertEqual(r1.presentation_key, self.metadata.stream_start_pts)
