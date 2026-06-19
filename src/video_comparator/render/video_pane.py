@@ -86,7 +86,7 @@ class VideoPane(wx.Panel):
         self.scaling_mode: ScalingMode = ScalingMode.INDEPENDENT
         self.display_size: Tuple[int, int] = (0, 0)
         self.current_time: float = 0.0
-        self.current_frame_index: int = 0
+        self.current_presentation_key: int = 0
 
         # Mouse interaction state
         self.is_dragging: bool = False
@@ -512,7 +512,7 @@ class VideoPane(wx.Panel):
                 f"Dimensions: {self.metadata.width}x{self.metadata.height} "
                 f"(display {display_width}x{display_height}) @ {self.metadata.fps:.3f} fps"
             )
-        lines.append(f"Time: {self.current_time:.3f}s / Frame: {self.current_frame_index}")
+        lines.append(f"Time: {self.current_time:.3f}s / Frame: {self.current_presentation_key}")
         lines.append(f"Zoom: {self.zoom_level:.2f}x")
         return lines
 
@@ -628,25 +628,24 @@ class VideoPane(wx.Panel):
         self.display_size = size
         self.Refresh()
 
-    def get_committed_frame_index(self) -> Optional[int]:
-        """UI chrome only: overlay frame label — not used for scheduling or cache keys.
+    def get_committed_presentation_key(self) -> Optional[int]:
+        """UI chrome only: overlay PTS key — not used for scheduling or cache keys.
 
-        Authoritative picture identity is ``presentation_key`` / ``presentation_ordinal`` on the
-        delivery package (BP8 will wire overlay from package; this shim is interim).
+        Authoritative picture identity is ``presentation_key`` on the delivery package.
         """
         if self.metadata is None or self.current_frame is None:
             return None
-        return self.current_frame_index
+        return self.current_presentation_key
 
-    def set_playback_info(self, time: float, frame_index: int) -> None:
-        """Set overlay time and frame label for display (UI chrome only — not scheduling).
+    def set_playback_info(self, time: float, presentation_key: int) -> None:
+        """Set overlay time and PTS key for display (UI chrome only — not scheduling).
 
         Args:
             time: Current playback time in seconds (from delivery package)
-            frame_index: Overlay frame label (``presentation_ordinal`` from package, not CFR index)
+            presentation_key: Overlay frame label (delivered ``presentation_key`` PTS ticks)
         """
         self.current_time = time
-        self.current_frame_index = frame_index
+        self.current_presentation_key = presentation_key
         self.Refresh()
 
     def reset_zoom_pan(self) -> None:

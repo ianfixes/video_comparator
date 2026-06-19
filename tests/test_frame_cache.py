@@ -81,7 +81,9 @@ class TestFrameCacheKDSRequests(unittest.TestCase):
     @staticmethod
     def _kds_decoder() -> MagicMock:
         decoder = MagicMock(spec=VideoDecoder)
-        decoder.metadata = MagicMock(total_frames=100, time_base=0.001, stream_start_pts=0, fps=30.0, duration=10.0)
+        decoder.metadata = MagicMock(
+            total_frames=100, time_base=1.0 / 30.0, stream_start_pts=0, fps=30.0, duration=10.0
+        )
         return decoder
 
     @staticmethod
@@ -113,7 +115,6 @@ class TestFrameCacheKDSRequests(unittest.TestCase):
         self.assertEqual(result.next_presentation_pts, 2)
         assert result.frame is not None
         np.testing.assert_array_equal(result.frame, np.full((2, 2, 3), 1, dtype=np.uint8))
-        self.assertEqual(result.presentation_ordinal, 1)
         decoder.fill_kds.assert_called_once_with(1, start_pts=1)
 
     def test_request_committed_selection_is_floor_when_target_between_pictures(self) -> None:
@@ -559,29 +560,8 @@ class TestTimelineStartCommittedContract(unittest.TestCase):
                 cache.close()
 
 
-class TestFrameCachePresentationOrdinalGoalState(unittest.TestCase):
-    """Goal state (L3): presentation_ordinal ranks by PTS; lattice_target returns exact neighbour."""
-
-    def test_out_of_order_put_ordinals_increase_with_presentation_pts(self) -> None:
-        """Ordinal is a presentation-order index, not a global insert counter."""
-        cache = FrameCache(max_memory_mb=10)
-        insert_order = [100, 104, 102, 101, 103]
-        for fill, pts in enumerate(insert_order):
-            cache.put(pts, np.full((2, 2, 3), fill, dtype=np.uint8))
-
-        ordinals_by_pts: dict[int, int] = {}
-        for pts in insert_order:
-            entry = cache._cache_entry_for_presentation_key(pts)
-            assert entry is not None
-            ordinals_by_pts[pts] = entry.presentation_ordinal
-
-        sorted_pts = sorted(insert_order)
-        for earlier, later in zip(sorted_pts, sorted_pts[1:]):
-            self.assertLess(
-                ordinals_by_pts[earlier],
-                ordinals_by_pts[later],
-                msg=f"ordinal must increase with PTS; ordinals={ordinals_by_pts!r}",
-            )
+class TestFrameCacheLatticeTargetGoalState(unittest.TestCase):
+    """Goal state (L3): lattice_target delivers exact neighbour PTS after refill."""
 
     def test_lattice_target_after_refill_returns_exact_key_not_floor(self) -> None:
         """Frame-step neighbour PTS must be delivered exactly after KDS refill."""
@@ -641,19 +621,17 @@ class TestFrameCacheAvi640GoalState(unittest.TestCase):
         self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
         self.assertEqual(result.presentation_key, target)
 
-    def test_forward_lattice_walk_keys_and_ordinals_non_decreasing(self) -> None:
+    def test_forward_lattice_walk_presentation_keys_non_decreasing(self) -> None:
         from tests.real_media_avi640 import assert_values_non_decreasing, walk_forward_lattice
 
         results = walk_forward_lattice(self.cache, self.metadata.stream_start_pts, 16)
         self.assertGreaterEqual(len(results), 3, msg="expected several lattice neighbours from stream open")
 
         keys = [result.presentation_key for result in results]
-        ordinals = [result.presentation_ordinal for result in results]
         assert_values_non_decreasing(self, keys, label="presentation_key")
-        assert_values_non_decreasing(self, ordinals, label="presentation_ordinal")
 
-    def test_prefetch_then_forward_lattice_ordinals_non_decreasing(self) -> None:
-        """Prefetch must not assign ordinals that make forward lattice steps jump backward."""
+    def test_prefetch_then_forward_lattice_presentation_keys_non_decreasing(self) -> None:
+        """Prefetch must not break forward lattice PTS monotonicity."""
         from tests.real_media_avi640 import assert_values_non_decreasing, walk_forward_lattice
         from video_comparator.sync.presentation_ticks import nominal_frame_period_pts_ticks
 
@@ -671,6 +649,4 @@ class TestFrameCacheAvi640GoalState(unittest.TestCase):
         self.assertGreaterEqual(len(results), 3)
 
         keys = [result.presentation_key for result in results]
-        ordinals = [result.presentation_ordinal for result in results]
         assert_values_non_decreasing(self, keys, label="presentation_key after prefetch")
-        assert_values_non_decreasing(self, ordinals, label="presentation_ordinal after prefetch")

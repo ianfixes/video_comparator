@@ -55,7 +55,6 @@ class CacheCapacityError(Exception):
 class _CacheEntry:
     frame: np.ndarray
     presentation_time_seconds: Optional[float]
-    presentation_ordinal: int = -1
 
 
 DEBUG_FORCE_UNIQUE_FRAMES = get_env_bool("DEBUG_FORCE_UNIQUE_FRAMES")
@@ -112,7 +111,6 @@ class FrameCache:
         # KDS request service: decoder bound once; largest GOP drives the capacity floor.
         self._decoder: Optional[VideoDecoder] = None
         self._largest_gop_pictures: int = 0
-        self._next_presentation_ordinal: int = 0
         self._prefetch_thread: Optional[threading.Thread] = None
 
     def get(self, presentation_key: int) -> Optional[np.ndarray]:
@@ -139,12 +137,9 @@ class FrameCache:
 
             stored = frame.copy()
             self._evict_if_needed(stored)
-            ordinal = self._next_presentation_ordinal
-            self._next_presentation_ordinal += 1
             self._cache[presentation_key] = _CacheEntry(
                 frame=stored,
                 presentation_time_seconds=presentation_time_seconds,
-                presentation_ordinal=ordinal,
             )
             frame_size = self._calculate_frame_memory(stored)
             self._frame_sizes[presentation_key] = frame_size
@@ -207,6 +202,10 @@ class FrameCache:
                     and decoder.next_kds_start_pts() is not None
                     and decoder.next_kds_start_pts() <= target_pts_ticks  # type: ignore[operator]
                 ):
+                    with self._lock:
+                        max_cached_key = max(self._cache.keys()) if self._cache else None
+                    if max_cached_key is not None and max_cached_key >= target_pts_ticks:
+                        break
                     pictures = decoder.fill_kds(1)
                     self._insert_kds_pictures(pictures)
         except SeekError as e:
@@ -367,7 +366,6 @@ class FrameCache:
         entry = self._cache_entry_for_presentation_key(floor_key)
         frame = self.get(floor_key)
         resolved_time = entry.presentation_time_seconds if entry is not None else None
-        ordinal = entry.presentation_ordinal if entry is not None else -1
         prev_key, next_key = self._lattice_neighbours(floor_key)
         return FrameResult(
             frame=frame,
@@ -375,7 +373,6 @@ class FrameCache:
             error=None,
             presentation_key=floor_key,
             resolved_presentation_time_seconds=resolved_time,
-            presentation_ordinal=ordinal,
             prev_presentation_pts=prev_key,
             next_presentation_pts=next_key,
         )
@@ -468,7 +465,6 @@ class FrameCache:
             self._frame_sizes.clear()
             self._current_memory_bytes = 0
             self._largest_gop_pictures = 0
-            self._next_presentation_ordinal = 0
 
     def prepare_for_decoder_close(self) -> None:
         """Stop background prefetch and detach the decoder before closing it (reload path).

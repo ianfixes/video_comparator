@@ -430,7 +430,7 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 - [x] **`seek-relative` / `seek-absolute`:** committed path via `_seek_timeline_seconds` / `_repl_seek_absolute` → `_on_timeline_scrub_release`
 - [x] **Invalid timeline position** on REPL seek → `ERR:` (`OutOfRangeError` / `ValueError`; `test_repl_seek_absolute_out_of_range_*`)
 - [x] REPL `info`: `timeline_label` seconds-only (BP8 label; `test_repl_info_*`, `test_multiline_info`)
-- [x] REPL one-liner `committed_f*`: from pane overlay (`get_committed_frame_index` ← `set_playback_info` / delivery package)
+- [x] REPL one-liner `committed_f*`: from pane overlay (`get_committed_presentation_key` ← `set_playback_info` / delivery package)
 
 **REPL infrastructure:**
 

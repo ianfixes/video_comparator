@@ -1000,20 +1000,18 @@ class TestApplicationBP8HappyPath(unittest.TestCase):
             status=FrameRequestStatus.SUCCESS,
             presentation_key=1000,
             resolved_presentation_time_seconds=1.0,
-            presentation_ordinal=30,
         )
         r2 = FrameResult(
             frame=np.zeros((2, 2, 3), dtype=np.uint8),
             status=FrameRequestStatus.SUCCESS,
             presentation_key=2000,
             resolved_presentation_time_seconds=1.5,
-            presentation_ordinal=36,
         )
         with patch("video_comparator.app.application.wx.CallAfter", side_effect=lambda fn, *a: fn(*a)):
-            self.app._on_frames_ready(r1, r2, 1.0, 30, 1.5, 36)
+            self.app._on_frames_ready(r1, r2, 1.0, 1000, 1.5, 2000)
 
-        pane1.set_playback_info.assert_called_once_with(1.0, 30)
-        pane2.set_playback_info.assert_called_once_with(1.5, 36)
+        pane1.set_playback_info.assert_called_once_with(1.0, 1000)
+        pane2.set_playback_info.assert_called_once_with(1.5, 2000)
 
     def test_scrub_drag_on_real_controller_uses_preview_not_committed(self) -> None:
         """End-to-end scrub drag hits cache preview path only (no committed / no prefill)."""
@@ -1074,7 +1072,7 @@ class TestApplicationBP8HappyPath(unittest.TestCase):
 
 
 class TestApplicationAvi640StepGoalState(unittest.TestCase):
-    """Goal state (L4): Application step dispatches real AVI stacks with monotonic overlay ordinals."""
+    """Goal state (L4): Application step dispatches real AVI stacks with monotonic overlay PTS keys."""
 
     def setUp(self) -> None:
         from unittest.mock import MagicMock
@@ -1127,7 +1125,7 @@ class TestApplicationAvi640StepGoalState(unittest.TestCase):
         close_stack(self.decoder_video1, self.frame_cache_video1)
         close_stack(self.decoder_video2, self.frame_cache_video2)
 
-    def test_execute_step_from_timeline_zero_monotonic_v1_keys_and_ordinals(self) -> None:
+    def test_execute_step_from_timeline_zero_monotonic_v1_presentation_keys(self) -> None:
         from tests.real_media_avi640 import assert_values_non_decreasing
         from video_comparator.common.types import FrameRequestStatus
 
@@ -1135,7 +1133,6 @@ class TestApplicationAvi640StepGoalState(unittest.TestCase):
         self.assertTrue(self.deliveries)
 
         keys = [self.deliveries[0][0].presentation_key]
-        ordinals = [self.deliveries[0][0].presentation_ordinal]
         for _ in range(12):
             result = self.application.execute_script_command("step 1")
             self.assertTrue(str(result).startswith("OK:"), msg=str(result))
@@ -1143,20 +1140,14 @@ class TestApplicationAvi640StepGoalState(unittest.TestCase):
             r1, _ = self.deliveries[-1]
             self.assertEqual(r1.status, FrameRequestStatus.SUCCESS)
             keys.append(r1.presentation_key)
-            ordinals.append(r1.presentation_ordinal)
 
-        assert_values_non_decreasing(self, keys, label="presentation_key")
-        assert_values_non_decreasing(self, ordinals, label="presentation_ordinal (pane Frame: N)")
+        assert_values_non_decreasing(self, keys, label="presentation_key (pane Frame: PTS)")
 
-    def test_stream_open_delivery_ordinal_is_low_presentation_rank(self) -> None:
-        """REPL/load path at T=0 must not surface a stale high insert ordinal in the delivery package."""
+    def test_stream_open_delivery_presentation_key_is_low_pts(self) -> None:
+        """REPL/load path at T=0 must not surface a stale high prefetch PTS in the delivery package."""
         from video_comparator.common.types import FrameRequestStatus
 
         self.playback_controller.deliver_current()
         r1, _ = self.deliveries[-1]
         self.assertEqual(r1.status, FrameRequestStatus.SUCCESS)
-        self.assertLess(
-            r1.presentation_ordinal,
-            16,
-            msg="stream-open Frame: N should be a low presentation rank on identical CFR pair",
-        )
+        self.assertEqual(r1.presentation_key, self.metadata.stream_start_pts)

@@ -729,7 +729,7 @@ class TestVideoPane(unittest.TestCase):
         """Test set_playback_info method."""
         self.pane.set_playback_info(10.5, 315)
         self.assertEqual(self.pane.current_time, 10.5)
-        self.assertEqual(self.pane.current_frame_index, 315)
+        self.assertEqual(self.pane.current_presentation_key, 315)
 
     def test_get_overlay_lines_matches_playback_and_metadata(self) -> None:
         """Overlay lines for REPL info match on-screen text."""

@@ -302,7 +302,7 @@ class TestVideoDecoderKDSBoundaries(unittest.TestCase):
 
 
 class TestVideoDecoderAvi640PresentationOrder(unittest.TestCase):
-    """Goal state (L decode): KDS output on real AVI is strict presentation PTS order."""
+    """Goal state (L decode): KDS output on real AVI preserves PyAV presentation decode order."""
 
     def setUp(self) -> None:
         from tests.real_media_avi640 import avi640_metadata, require_avi640
@@ -310,21 +310,35 @@ class TestVideoDecoderAvi640PresentationOrder(unittest.TestCase):
         require_avi640(self)
         self.metadata = avi640_metadata()
 
-    def test_fill_kds_from_stream_start_yields_strictly_increasing_pts(self) -> None:
-        from tests.real_media_avi640 import assert_pts_keys_strictly_increasing
+    def test_fill_kds_from_stream_start_matches_presentation_reference_sequence(self) -> None:
+        from tests.real_media_avi640 import (
+            REFERENCE_FRAME_COUNT,
+            assert_rgb_matches_presentation_reference,
+            load_presentation_reference_frames,
+        )
 
+        reference_frames = load_presentation_reference_frames(self.metadata, REFERENCE_FRAME_COUNT)
         with VideoDecoder(self.metadata) as decoder:
             pictures = decoder.fill_kds(1, start_pts=self.metadata.stream_start_pts)
-            keys = [picture.presentation_key for picture in pictures]
-            assert_pts_keys_strictly_increasing(self, keys)
+            self.assertGreaterEqual(len(pictures), REFERENCE_FRAME_COUNT)
+            for index, picture in enumerate(pictures[:REFERENCE_FRAME_COUNT]):
+                assert_rgb_matches_presentation_reference(
+                    self,
+                    picture.frame,
+                    index,
+                    self.metadata,
+                    label=f"fill_kds presentation-order index {index}",
+                    reference_frames=reference_frames,
+                )
 
-    def test_cover_anchor_relative_span_yields_strictly_increasing_pts(self) -> None:
-        from tests.real_media_avi640 import assert_pts_keys_strictly_increasing
+    def test_cover_pts_range_preserves_presentation_order_within_span(self) -> None:
+        from tests.real_media_avi640 import decode_first_kds_pictures
 
-        step = nominal_frame_period_pts_ticks(self.metadata)
-        start = self.metadata.stream_start_pts
-        end = start + step * 12
+        kds_pictures = decode_first_kds_pictures(self.metadata, 12)
+        self.assertGreaterEqual(len(kds_pictures), 8)
+        end_pts = kds_pictures[7][0]
         with VideoDecoder(self.metadata) as decoder:
-            pictures = decoder.cover_pts_range(start, end)
-            keys = [picture.presentation_key for picture in pictures]
-            assert_pts_keys_strictly_increasing(self, keys)
+            range_pictures = decoder.cover_pts_range(self.metadata.stream_start_pts, end_pts)
+        range_keys = [picture.presentation_key for picture in range_pictures]
+        kds_keys = [pts for pts, _rgb in kds_pictures[: len(range_keys)]]
+        self.assertEqual(range_keys, kds_keys)

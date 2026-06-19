@@ -1075,7 +1075,7 @@ class Application:
     def _repl_committed_frame_display(pane: Optional[VideoPane]) -> str:
         if pane is None:
             return "?"
-        index = pane.get_committed_frame_index()
+        index = pane.get_committed_presentation_key()
         return "?" if index is None else str(index)
 
     def _repl_status_summary(self) -> str:

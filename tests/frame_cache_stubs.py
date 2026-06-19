@@ -23,7 +23,6 @@ def stub_playback_frame_result(
         status=FrameRequestStatus.SUCCESS,
         presentation_key=presentation_key,
         resolved_presentation_time_seconds=presentation_key * 0.001,
-        presentation_ordinal=presentation_key,
         next_presentation_pts=next_presentation_pts,
     )
 

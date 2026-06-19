@@ -227,11 +227,12 @@ class VideoDecoder:
         while True:
             kds = self.fill_kds(1)
             pictures.extend(kds)
-            if pictures and pictures[-1].presentation_key >= end_pts:
+            # TODO: replace this brute-force search with a member variable of some kind
+            if pictures and max(picture.presentation_key for picture in pictures) >= end_pts:
                 break
             if self._pending_kds_start is None:
                 break
-        return pictures
+        return [picture for picture in pictures if start_pts <= picture.presentation_key <= end_pts]
 
     def __enter__(self) -> "VideoDecoder":
         """Context manager: ``with VideoDecoder(...) as dec:``."""

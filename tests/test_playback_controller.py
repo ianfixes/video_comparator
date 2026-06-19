@@ -883,11 +883,11 @@ class TestPlaybackControllerBP6HappyPath(unittest.TestCase):
         """Panes can no-op paint when presentation_key matches the on-screen picture."""
         controller = self._controller()
         controller.deliver_current()
-        r1, r2, _, ord1, _, ord2 = self.callbacks[0]
+        r1, r2, _, pts1, _, pts2 = self.callbacks[0]
         self.assertGreaterEqual(r1.presentation_key, 0)
         self.assertGreaterEqual(r2.presentation_key, 0)
-        self.assertEqual(ord1, r1.presentation_ordinal)
-        self.assertEqual(ord2, r2.presentation_ordinal)
+        self.assertEqual(pts1, r1.presentation_key)
+        self.assertEqual(pts2, r2.presentation_key)
 
 
 class _LatticeStepFixture(unittest.TestCase):
@@ -958,7 +958,6 @@ class _LatticeStepFixture(unittest.TestCase):
             status=FrameRequestStatus.SUCCESS,
             presentation_key=key,
             resolved_presentation_time_seconds=key * 0.001,
-            presentation_ordinal=key,
             next_presentation_pts=next_pts,
             prev_presentation_pts=prev_pts,
         )
@@ -1199,23 +1198,20 @@ class TestPlaybackControllerAvi640LatticeStepGoalState(unittest.TestCase):
         close_stack(self.decoder_video1, self.frame_cache_video1)
         close_stack(self.decoder_video2, self.frame_cache_video2)
 
-    def test_deliver_at_timeline_zero_then_forward_steps_monotonic_keys_and_ordinals(self) -> None:
+    def test_deliver_at_timeline_zero_then_forward_steps_monotonic_presentation_keys(self) -> None:
         from tests.real_media_avi640 import assert_values_non_decreasing
 
         self.controller.deliver_current()
         self.assertTrue(self.callbacks)
 
         keys = [self.callbacks[0][0].presentation_key]
-        ordinals = [self.callbacks[0][0].presentation_ordinal]
         for _ in range(12):
             self.controller.frame_step_forward()
             self.assertTrue(self.callbacks)
             r1, _ = self.callbacks[-1]
             keys.append(r1.presentation_key)
-            ordinals.append(r1.presentation_ordinal)
 
-        assert_values_non_decreasing(self, keys, label="presentation_key")
-        assert_values_non_decreasing(self, ordinals, label="presentation_ordinal (overlay Frame: N)")
+        assert_values_non_decreasing(self, keys, label="presentation_key (overlay Frame: PTS)")
 
     def test_forward_step_delivers_requested_lattice_neighbour_pts(self) -> None:
         """Each forward step must paint the exact ``next_presentation_pts`` from the prior package."""
@@ -1229,13 +1225,13 @@ class TestPlaybackControllerAvi640LatticeStepGoalState(unittest.TestCase):
 
         self.assertEqual(delivered.presentation_key, expected)
 
-    def test_stream_open_overlay_ordinal_is_presentation_rank_not_insert_watermark(self) -> None:
-        """At T=0, Frame: N must index the delivered picture (~0), not a high prefetch ordinal."""
+    def test_stream_open_overlay_presentation_key_is_anchor_not_prefetch_watermark(self) -> None:
+        """At T=0, Frame: PTS must reflect the delivered picture, not a high prefetch key."""
         self.controller.deliver_current()
         r1, _ = self.callbacks[-1]
         self.assertEqual(r1.status, FrameRequestStatus.SUCCESS)
         self.assertLess(
-            r1.presentation_ordinal,
-            16,
-            msg="stream-open ordinal should be a low presentation rank, not hundreds from insert order",
+            r1.presentation_key,
+            110,
+            msg="stream-open presentation_key should be anchor PTS, not a high prefetch key",
         )

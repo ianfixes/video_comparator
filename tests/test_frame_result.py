@@ -55,25 +55,22 @@ class TestFrameResult(unittest.TestCase):
         self.assertEqual(result.status, FrameRequestStatus.SUCCESS)
         self.assertIsNone(result.error)
         self.assertEqual(result.presentation_key, -1)
-        self.assertEqual(result.presentation_ordinal, -1)
         self.assertIsNone(result.resolved_presentation_time_seconds)
         self.assertIsNone(result.prev_presentation_pts)
         self.assertIsNone(result.next_presentation_pts)
 
     def test_carries_presentation_identity_and_lattice(self) -> None:
-        """The package exposes the delivered picture's PTS, time, ordinal, and lattice neighbours."""
+        """The package exposes the delivered picture's PTS, time, and lattice neighbours."""
         result = FrameResult(
             frame=None,
             status=FrameRequestStatus.SUCCESS,
             presentation_key=48000,
             resolved_presentation_time_seconds=0.5,
-            presentation_ordinal=12,
             prev_presentation_pts=46500,
             next_presentation_pts=49500,
         )
         self.assertEqual(result.presentation_key, 48000)
         self.assertEqual(result.resolved_presentation_time_seconds, 0.5)
-        self.assertEqual(result.presentation_ordinal, 12)
         self.assertEqual(result.prev_presentation_pts, 46500)
         self.assertEqual(result.next_presentation_pts, 49500)
 

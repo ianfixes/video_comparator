@@ -478,11 +478,11 @@ class PlaybackController:
         self.frame_callback(result_v1, result_v2, time_v1, frame_v1, time_v2, frame_v2)
 
     def _overlay_from_package(self, result: FrameResult) -> Tuple[float, int]:
-        """Overlay (time seconds, presentation ordinal) from the delivered package only."""
+        """Overlay (time seconds, presentation PTS key) from the delivered package only."""
         time_s = (
             result.resolved_presentation_time_seconds if result.resolved_presentation_time_seconds is not None else 0.0
         )
-        return time_s, result.presentation_ordinal
+        return time_s, result.presentation_key
 
     def _annotate_error_with_video_context(self, video_id: int, error: Exception) -> Exception:
         """Attach decoder identity context (video slot and file) to frame errors."""
