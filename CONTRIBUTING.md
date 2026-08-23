@@ -33,9 +33,9 @@ Use `poetry`: `poetry install`.
 
 ## Architecture Overview
 
-Normative engineering model (KDS, cache, comparison clock): **[Architecture.md](Architecture.md)** § *End-to-end strategy: KDS, cache, comparison clock, and UI*. End-user operation: **[MANUAL.md](MANUAL.md)**. Product requirements: **[Specification.md](Specification.md)**.
+Normative engineering model (KDS decode batches, **access plans**, **`KdsSegment`** step lattice): **[Architecture.md](Architecture.md)** § *Keyframe-delimited sequence (KDS) decode model — L3* (glossary: *Terminology: decode, access, and stepping*). End-user operation: **[MANUAL.md](MANUAL.md)**. Product requirements: **[Specification.md](Specification.md)**.
 
-**Goal state vs tree:** Specification and Architecture describe **target behavior**. **[TODO.md](TODO.md)** tracks what is implemented today and what remains (Phase 4–5 KDS refactor, scrub lifecycle, honest overlays, etc.). Do not assume every normative API in those documents already exists in code.
+**Goal state vs tree:** Specification and Architecture describe **target behavior**. **[TODO.md](TODO.md)** tracks what is implemented today and what remains (**BP7b** — segment step lattice, access plans, lookback probe). Do not assume every normative API in those documents already exists in code.
 
 The application follows a modular architecture:
 

@@ -1,7 +1,9 @@
 """Video decoder engine (KDS, PTS-only).
 
 Open container, seek to keyframes, and decode keyframe-delimited sequences (KDS) forward in
-presentation order. Cache keys are raw stream PTS (``presentation_key``).
+**KDS decode-walk order** (demuxer forward; PTS is not monotonic in the walk). Cache keys are raw
+stream PTS (``presentation_key``). Random access to PTS T is an **access plan** (FrameCache, BP7b);
+this module exposes the KDS primitives only.
 
 KDS API (L3 — keyframe-delimited sequences):
 - ``seek_to_keyframe`` — demuxer seek; decode only the landing keyframe; hold the demuxer at the
@@ -13,7 +15,7 @@ Seconds ↔ PTS conversion belongs at scheduling boundaries (``presentation_tick
 """
 
 from dataclasses import dataclass
-from typing import Any, Iterator, List, Optional, Type, cast
+from typing import Any, Iterator, List, Optional, Type
 
 import av
 import numpy as np
@@ -216,6 +218,10 @@ class VideoDecoder:
     def next_kds_start_pts(self) -> Optional[int]:
         """PTS of the keyframe beginning the next KDS, or ``None`` at end-of-file."""
         return self._pending_kds_start.presentation_key if self._pending_kds_start is not None else None
+
+    def current_anchor_pts(self) -> Optional[int]:
+        """PTS of the current KDS anchor, or ``None`` when not positioned."""
+        return self._kds_anchor_pts
 
     def cover_pts_range(self, start_pts: int, end_pts: int) -> List[DecodedPicture]:
         """Decode every picture with PTS in the bounded inclusive interval ``[start_pts, end_pts]``.

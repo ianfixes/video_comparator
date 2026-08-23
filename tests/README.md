@@ -1,8 +1,8 @@
 # Conventions for tests
 
-**Goal state vs tree:** **Specification.md** and **Architecture.md** describe normative behaviour (KDS decode, `request_committed` / `request_preview`, `deliver_at_targets`, per-pane play/step paint). After Phase 0 purge, **legacy APIs are gone**. Tests for build phases not yet gated are skipped with `@unittest.skip("requires-BPn")` per **[TODO.md](../TODO.md)** *Linear Development Contract*.
+**Goal state vs tree:** **Specification.md** and **Architecture.md** describe normative behaviour (KDS batches, **access plans**, **`KdsSegment`** step lattice, `request_committed` / `request_preview`, `deliver_at_targets`, per-pane play/step paint). After Phase 0 purge, **legacy APIs are gone**. Tests for build phases not yet gated are skipped with `@unittest.skip("requires-BPn")` per **[TODO.md](../TODO.md)** *Linear Development Contract*.
 
-**Active unit tests (default `validate.sh`):** Through **BP4** — `test_video_decoder.py`, `test_frame_cache.py`, `test_prefill_strategy.py`, `test_presentation_ticks.py`, `test_frame_result.py`, foundation tests (BP1). **BP6+** — `test_playback_controller.py` (partial). Picture-correctness on real AVI: `test_avi640_picture_correctness.py` (PyAV presentation-order reference). Un-skip tests when that BP's gate passes in TODO.md.
+**Active unit tests (default `validate.sh`):** Through **BP4** — `test_video_decoder.py`, `test_frame_cache.py`, `test_prefill_strategy.py`, `test_presentation_ticks.py`, `test_frame_result.py`, foundation tests (BP1). **BP6+** — `test_playback_controller.py` (partial). Picture-correctness on real AVI: `test_avi640_picture_correctness.py` (**KDS decode-walk** raster oracle). **BP7b** goal-state tests are skipped with `@unittest.skip("requires-BP7b")` until segment step lattice ships.
 
 ## GUI integration (MT TestSuite)
 
@@ -40,9 +40,9 @@ Examples:
 - `RUN_GUI_INTEGRATION=1 poetry run pytest tests/test_manual_suite_integration.py::TestManualSuiteSyncIntegration -v`
 - `RUN_GUI_INTEGRATION=1 poetry run pytest tests/test_manual_suite_integration.py::TestManualSuitePlaybackRate -v`
 
-## PyAV presentation-order reference (picture correctness)
+## PyAV KDS decode-walk reference (picture correctness)
 
-- `tests/test_avi640_picture_correctness.py` — pipeline layers compared against an independent `container.decode` walk (`tests/real_media_avi640.py`). Exact `np.array_equal` on RGB rasters; no ffmpeg dependency.
+- `tests/test_avi640_picture_correctness.py` — pipeline layers compared against an independent `container.decode` walk in **KDS decode-walk order** (`tests/real_media_avi640.py`). Exact `np.array_equal` on RGB rasters; no ffmpeg dependency. **Step-lattice sequence** tests (0→1→2 stepping) are **BP7b** (`requires-BP7b`).
 - `tests/test_raster_matching.py` — synthetic unit tests for raster diff / greedy / brute-force matching helpers (no media files).
 
 ## Unit tests

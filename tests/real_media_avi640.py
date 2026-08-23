@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import av
 import numpy as np
@@ -13,7 +13,7 @@ import numpy as np
 from video_comparator.cache.frame_cache import FrameCache
 from video_comparator.cache.frame_result import FrameResult
 from video_comparator.common.types import FrameRequestStatus
-from video_comparator.decode.video_decoder import VideoDecoder
+from video_comparator.decode.video_decoder import DecodedPicture, VideoDecoder
 from video_comparator.media.video_metadata import VideoMetadata
 
 AVI_640_FILENAME = "file_example_AVI_640_800kB.avi"
@@ -44,7 +44,11 @@ def pyav_presentation_order_reference(
     metadata: VideoMetadata,
     count: int,
 ) -> List[Tuple[int, np.ndarray]]:
-    """Independent PyAV ``container.decode`` walk: first ``count`` pictures in presentation order."""
+    """Independent PyAV ``container.decode`` walk: first ``count`` pictures in **KDS decode-walk order**.
+
+    Alias: ``kds_decode_walk_reference`` — PTS is not monotonic in this walk; use
+    ``presentation_time_pts_from_keys`` for sorted presentation-time PTS lists.
+    """
     if metadata.file_path is None:
         raise ValueError("metadata.file_path is required")
     container = av.open(str(metadata.file_path.absolute()))
@@ -62,8 +66,63 @@ def pyav_presentation_order_reference(
         container.close()
 
 
+def kds_decode_walk_reference(
+    metadata: VideoMetadata,
+    count: int,
+) -> List[Tuple[int, np.ndarray]]:
+    """Alias for ``pyav_presentation_order_reference`` (KDS decode-walk order oracle)."""
+    return pyav_presentation_order_reference(metadata, count)
+
+
+@dataclass(frozen=True)
+class KdsSegmentSpan:
+    """Test helper mirroring normative ``KdsSegment`` PTS span fields (no access-plan metadata)."""
+
+    anchor_pts: int
+    min_pts: int
+    max_pts: int
+    pts_in_presentation_time_order: tuple[int, ...]
+
+
+def presentation_time_pts_from_keys(keys: Sequence[int]) -> tuple[int, ...]:
+    """Sorted unique PTS in presentation-time order."""
+    return tuple(sorted(set(keys)))
+
+
+def kds_segment_span_from_pictures(
+    pictures: Sequence[DecodedPicture],
+    *,
+    anchor_pts: int | None = None,
+) -> KdsSegmentSpan:
+    """Build a ``KdsSegmentSpan`` from decoder ``DecodedPicture`` objects."""
+    pts = presentation_time_pts_from_keys([int(p.presentation_key) for p in pictures])
+    if not pts:
+        raise ValueError("empty picture burst")
+    anchor = int(anchor_pts if anchor_pts is not None else pts[0])
+    return KdsSegmentSpan(
+        anchor_pts=anchor,
+        min_pts=pts[0],
+        max_pts=pts[-1],
+        pts_in_presentation_time_order=pts,
+    )
+
+
+def expected_step_lattice_neighbours(
+    pts_sorted: Sequence[int],
+    key: int,
+) -> tuple[int | None, int | None]:
+    """``(prev, next)`` in presentation-time order within ``pts_sorted``."""
+    ordered = presentation_time_pts_from_keys(pts_sorted)
+    if key not in ordered:
+        return None, None
+    index = ordered.index(key)
+    prev_pts = ordered[index - 1] if index > 0 else None
+    next_pts = ordered[index + 1] if index + 1 < len(ordered) else None
+    return prev_pts, next_pts
+
+
 def load_presentation_reference_by_pts(metadata: VideoMetadata, count: int) -> Dict[int, np.ndarray]:
-    """PyAV presentation-order walk keyed by stream PTS ticks."""
+    """KDS decode-walk reference keyed by stream PTS ticks."""
     pairs = pyav_presentation_order_reference(metadata, count)
     reference_by_pts = dict(pairs)
     if pairs and metadata.stream_start_pts not in reference_by_pts:
@@ -72,7 +131,7 @@ def load_presentation_reference_by_pts(metadata: VideoMetadata, count: int) -> D
 
 
 def load_presentation_reference_frames(metadata: VideoMetadata, count: int) -> List[np.ndarray]:
-    """Presentation-order RGB rasters ``0 .. count-1`` from a direct PyAV decode walk."""
+    """KDS decode-walk RGB rasters ``0 .. count-1`` from a direct PyAV decode walk."""
     return [rgb for _pts, rgb in pyav_presentation_order_reference(metadata, count)]
 
 
@@ -109,8 +168,8 @@ def assert_rgb_matches_reference_at_pts(
 ) -> None:
     """Goal state: delivered raster equals PyAV reference at ``presentation_key``.
 
-    When ``presentation_key`` is absent from ``reference_by_pts`` (lattice steps past the
-    presentation-order sample window), fall back to an independent decoder walk at that PTS.
+    When ``presentation_key`` is absent from ``reference_by_pts`` (step past the decode-walk
+    reference window), fall back to an independent decoder walk at that PTS.
     """
     if presentation_key in reference_by_pts:
         reference = reference_by_pts[presentation_key]
@@ -147,7 +206,7 @@ def assert_rgb_matches_presentation_reference(
     label: str,
     reference_frames: List[np.ndarray] | None = None,
 ) -> None:
-    """Goal state: delivered raster equals PyAV presentation-order reference ``reference_index``."""
+    """Goal state: delivered raster equals KDS decode-walk reference ``reference_index``."""
     reference = (
         reference_frames[reference_index]
         if reference_frames is not None
@@ -310,7 +369,7 @@ def open_avi640_stack(*, max_memory_mb: int = 100) -> Tuple[VideoMetadata, Video
 
 
 def assert_pts_keys_strictly_increasing(test_case: unittest.TestCase, keys: List[int]) -> None:
-    """Decoder KDS output must be in strict presentation PTS order."""
+    """Presentation-time sorted PTS list must be strictly increasing."""
     test_case.assertGreaterEqual(len(keys), 2, msg=f"need at least two PTS keys, got {keys!r}")
     for prev, cur in zip(keys, keys[1:]):
         test_case.assertGreater(
@@ -331,7 +390,7 @@ def assert_values_non_decreasing(test_case: unittest.TestCase, values: List[int]
 
 
 def walk_forward_lattice(cache: FrameCache, start_pts: int, steps: int) -> List[FrameResult]:
-    """Follow ``next_presentation_pts`` with ``lattice_target=True`` for ``steps`` deliveries."""
+    """Follow ``next_presentation_pts`` with ``lattice_target=True`` for ``steps`` deliveries (step lattice walk)."""
     results: List[FrameResult] = []
     current = cache.request_committed(start_pts)
     if current.status is not FrameRequestStatus.SUCCESS:

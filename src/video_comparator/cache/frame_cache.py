@@ -3,7 +3,8 @@
 Responsibilities:
 - Frame storage and retrieval keyed by ``presentation_key`` (stream PTS ticks), thread-safe
 - LRU eviction with a strategy-protected key set; per-stream capacity floor over the largest GOP
-- ``request_committed`` / ``request_preview`` synchronous PTS requests fulfilled via KDS decode
+- ``request_committed`` / ``request_preview`` synchronous PTS requests fulfilled via **access plans**
+  (KDS decode; target: ``KdsSegment`` + **step lattice** neighbours — BP7b)
 - Background ``prefetch_ranges`` of a strategy's bounded PTS ranges (decoder maps ranges -> KDS)
 
 **Cache retention (normative):** Navigation (Stop, seek, step, strategy change) retains cached
@@ -16,8 +17,8 @@ at the decoder boundary.
 
 **Stream anchor shim (normative exception):** When a committed or preview request targets
 ``stream_start_pts`` and the inequality rule has no floor after the first fill/landing, L3 may
-insert one synthetic entry at ``stream_start_pts`` (raster copied from the lowest PTS in that
-segment; overlay time 0.0). Mid-timeline targets never get this shim.
+insert one synthetic entry at ``stream_start_pts`` (raster copied from the playhead ``KdsSegment``
+``min_pts``; overlay time 0.0). Mid-timeline targets never get this shim.
 """
 
 import math
@@ -28,7 +29,14 @@ from typing import Any, Dict, List, Optional, Set, TextIO, Tuple
 
 import numpy as np
 
+from video_comparator.cache.access_plan import AccessPlan, access_plan_for, should_elide_rap_seek
 from video_comparator.cache.frame_result import FrameResult
+from video_comparator.cache.kds_segment import (
+    KdsSegment,
+    KdsSegmentRole,
+    kds_segment_from_pictures,
+    step_lattice_neighbours,
+)
 from video_comparator.cache.prefill_strategy import PrefillStrategy
 from video_comparator.common.shell import get_env_bool, vd_debug_print
 from video_comparator.common.types import FrameRequestStatus
@@ -113,6 +121,8 @@ class FrameCache:
         self._largest_gop_pictures: int = 0
         self._prefetch_thread: Optional[threading.Thread] = None
         self._insert_batch_depth: int = 0
+        self._segments: List[KdsSegment] = []
+        self._playhead_segment: Optional[KdsSegment] = None
 
     def get(self, presentation_key: int) -> Optional[np.ndarray]:
         """Retrieve a frame by presentation key (thread-safe). Returns a copy, or None on miss."""
@@ -177,13 +187,12 @@ class FrameCache:
     def request_committed(self, target_pts_ticks: int, *, lattice_target: bool = False) -> FrameResult:
         """Committed PTS request: return the last cached picture with PTS <= target.
 
-        Cache hit when the KDS covering the target is already filled; otherwise seek to the
-        target's keyframe and ``fill_kds`` until a picture at or before the target is cached
-        (or end-of-file). The returned package carries lattice ``prev``/``next`` neighbours.
+        Cache hit when the playhead ``KdsSegment`` covers the target; otherwise run an
+        **access plan** (Path N=1 or N>1). The returned package carries **step lattice**
+        ``prev``/``next`` neighbours from the playhead segment.
 
         When ``lattice_target`` is True (frame-step neighbour PTS), the cache must hold that
-        exact presentation key or refill via KDS — floor-only hits between sparse lattice points
-        are not used.
+        exact presentation key in the playhead segment or refill via access plan.
         """
         self._validate_request_key(target_pts_ticks)
         self.cancel_prefetch()
@@ -197,22 +206,7 @@ class FrameCache:
         first_fill_pictures: List[DecodedPicture] = []
         try:
             with self._decoder_lock:
-                pictures = decoder.fill_kds(1, start_pts=target_pts_ticks)
-                first_fill_pictures.extend(pictures)
-                self._insert_kds_pictures(pictures)
-                # Defensive: if the target lies beyond this KDS (next keyframe <= target), keep filling.
-                while (
-                    decoder.has_more_kds()
-                    and decoder.next_kds_start_pts() is not None
-                    and decoder.next_kds_start_pts() <= target_pts_ticks  # type: ignore[operator]
-                ):
-                    with self._lock:
-                        max_cached_key = max(self._cache.keys()) if self._cache else None
-                    if max_cached_key is not None and max_cached_key >= target_pts_ticks:
-                        break
-                    pictures = decoder.fill_kds(1)
-                    first_fill_pictures.extend(pictures)
-                    self._insert_kds_pictures(pictures)
+                first_fill_pictures = self._execute_access_plan(decoder, metadata, target_pts_ticks)
         except SeekError as e:
             return self._error_result(target_pts_ticks, FrameRequestStatus.SEEK_ERROR, e)
         except DecodeError as e:
@@ -225,7 +219,7 @@ class FrameCache:
                 and first_fill_pictures
                 and not self.has_presentation_key(metadata.stream_start_pts)
             ):
-                anchor_picture = first_fill_pictures[0]
+                anchor_picture = min(first_fill_pictures, key=lambda p: p.presentation_key)
                 self.put(
                     metadata.stream_start_pts,
                     anchor_picture.frame,
@@ -282,6 +276,7 @@ class FrameCache:
         """
         ranges = strategy.prefill_ranges()
         self._rebuild_strategy_protected_keys(ranges)
+        metadata = decoder.metadata
         for pts_range in ranges:
             if self._cancellation_event.is_set():
                 break
@@ -289,7 +284,9 @@ class FrameCache:
                 continue
             try:
                 with self._decoder_lock:
-                    pictures = decoder.cover_pts_range(pts_range.start_pts, pts_range.end_pts)
+                    pictures = self._fill_pts_range_with_access_plan(
+                        decoder, metadata, pts_range.start_pts, pts_range.end_pts
+                    )
             except (SeekError, DecodeError):
                 break
             if not self._insert_prefetch_pictures(pictures, ranges):
@@ -332,45 +329,159 @@ class FrameCache:
             return any(key > target_pts_ticks for key in self._cache)
 
     def _committed_cache_hit(self, target_pts_ticks: int, *, lattice_target: bool) -> Optional[int]:
-        """Return a cached presentation key when committed selection needs no decode.
-
-        ``lattice_target`` (frame-step neighbour PTS) requires an exact cache key match.
-        Otherwise use the last cached picture with PTS <= target when the filled span
-        already covers that selection (including sparse lattice gaps).
-        """
+        """Return a cached presentation key when committed selection needs no decode."""
         if lattice_target:
-            return target_pts_ticks if self.has_presentation_key(target_pts_ticks) else None
-
-        if self.has_presentation_key(target_pts_ticks):
-            return target_pts_ticks
-
-        floor = self._best_cached_presentation_key_at_or_before(target_pts_ticks)
-        if floor is None:
+            if not self.has_presentation_key(target_pts_ticks):
+                return None
+            if self._playhead_segment is None:
+                return target_pts_ticks
+            if target_pts_ticks in self._playhead_segment.pts_in_presentation_time_order:
+                return target_pts_ticks
             return None
 
-        if not self._has_cached_key_strictly_greater(target_pts_ticks):
-            return floor if floor <= target_pts_ticks else None
-
-        if floor < target_pts_ticks:
-            _, next_key = self._lattice_neighbours(floor)
-            if next_key is not None and next_key > target_pts_ticks:
+        if self._target_in_playhead_segment(target_pts_ticks):
+            floor = self._best_cached_presentation_key_at_or_before(target_pts_ticks)
+            if floor is not None:
                 return floor
 
-        return floor
+        return None
 
-    def _lattice_neighbours(self, presentation_key: int) -> Tuple[Optional[int], Optional[int]]:
-        """Greatest cached PTS strictly below and least cached PTS strictly above ``presentation_key``."""
-        with self._lock:
-            keys = sorted(self._cache.keys())
-        prev_key: Optional[int] = None
-        next_key: Optional[int] = None
-        for key in keys:
-            if key < presentation_key:
-                prev_key = key
-            elif key > presentation_key:
-                next_key = key
+    def _target_in_playhead_segment(self, target_pts_ticks: int) -> bool:
+        segment = self._playhead_segment
+        if segment is None:
+            return False
+        return segment.min_pts <= target_pts_ticks <= segment.max_pts
+
+    def _next_retained_segment_after_playhead(self) -> Optional[KdsSegment]:
+        if self._playhead_segment is None:
+            return None
+        playhead_max = self._playhead_segment.max_pts
+        candidates = [segment for segment in self._segments if segment.min_pts > playhead_max]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda segment: segment.min_pts)
+
+    def _step_lattice_neighbours(self, presentation_key: int) -> Tuple[Optional[int], Optional[int]]:
+        return step_lattice_neighbours(
+            presentation_key,
+            self._playhead_segment,
+            self._next_retained_segment_after_playhead(),
+        )
+
+    def _build_access_plan(self, metadata: VideoMetadata, target_pts: int) -> AccessPlan:
+        keyframes = metadata.keyframe_pts_index or (metadata.stream_start_pts,)
+        policy_a = target_pts == metadata.stream_start_pts
+        return access_plan_for(
+            target_pts,
+            stream_start_pts=metadata.stream_start_pts,
+            keyframe_pts_index=keyframes,
+            lookback_n=metadata.keyframe_lookback_max,
+            policy_a=policy_a,
+        )
+
+    def _record_kds_segment(
+        self,
+        pictures: List[DecodedPicture],
+        *,
+        step_keyframe_index: int,
+        plan: AccessPlan,
+        role: KdsSegmentRole,
+    ) -> KdsSegment:
+        if not pictures:
+            raise ValueError("KdsSegment requires pictures")
+        segment = kds_segment_from_pictures(
+            pictures,
+            anchor_pts=pictures[0].presentation_key,
+            keyframe_index=step_keyframe_index,
+            plan_rap_pts=plan.rap_pts,
+            lookback_n=plan.lookback_n,
+            role=role,
+        )
+        self._segments.append(segment)
+        if role == KdsSegmentRole.PLAYHEAD:
+            self._playhead_segment = segment
+        return segment
+
+    def _execute_access_plan(
+        self,
+        decoder: VideoDecoder,
+        metadata: VideoMetadata,
+        target_pts: int,
+    ) -> List[DecodedPicture]:
+        plan = self._build_access_plan(metadata, target_pts)
+        all_pictures: List[DecodedPicture] = []
+
+        if not should_elide_rap_seek(decoder.current_anchor_pts(), plan.rap_pts):
+            decoder.seek_to_keyframe(plan.rap_pts)
+
+        for step in plan.steps:
+            if step.role == KdsSegmentRole.PRIME:
+                pictures = decoder.fill_kds(step.fill_kds_count)
+                self._insert_kds_pictures(pictures)
+                self._record_kds_segment(
+                    pictures,
+                    step_keyframe_index=step.keyframe_index,
+                    plan=plan,
+                    role=KdsSegmentRole.PRIME,
+                )
+                all_pictures.extend(pictures)
+
+        playhead_step = plan.steps[-1]
+        while True:
+            pictures = decoder.fill_kds(playhead_step.fill_kds_count)
+            self._insert_kds_pictures(pictures)
+            self._record_kds_segment(
+                pictures,
+                step_keyframe_index=playhead_step.keyframe_index,
+                plan=plan,
+                role=KdsSegmentRole.PLAYHEAD,
+            )
+            all_pictures.extend(pictures)
+
+            with self._lock:
+                max_cached_key = max(self._cache.keys()) if self._cache else None
+            if max_cached_key is not None and max_cached_key >= target_pts:
                 break
-        return prev_key, next_key
+            if not decoder.has_more_kds():
+                break
+            next_start = decoder.next_kds_start_pts()
+            if next_start is None or next_start > target_pts:
+                break
+
+        return all_pictures
+
+    def _fill_pts_range_with_access_plan(
+        self,
+        decoder: VideoDecoder,
+        metadata: VideoMetadata,
+        start_pts: int,
+        end_pts: int,
+    ) -> List[DecodedPicture]:
+        """Fill ``[start_pts, end_pts]`` using access-plan machinery (prefetch path)."""
+        collected: List[DecodedPicture] = []
+        plan = self._build_access_plan(metadata, start_pts)
+
+        if not should_elide_rap_seek(decoder.current_anchor_pts(), plan.rap_pts):
+            decoder.seek_to_keyframe(plan.rap_pts)
+
+        for step in plan.steps:
+            if step.role == KdsSegmentRole.PRIME:
+                pictures = decoder.fill_kds(step.fill_kds_count)
+                collected.extend(pictures)
+
+        while True:
+            pictures = decoder.fill_kds(1)
+            collected.extend(pictures)
+            if pictures and max(picture.presentation_key for picture in pictures) >= end_pts:
+                break
+            if not decoder.has_more_kds():
+                break
+            next_start = decoder.next_kds_start_pts()
+            if next_start is not None and next_start > end_pts:
+                break
+
+        filtered = [picture for picture in collected if start_pts <= picture.presentation_key <= end_pts]
+        return filtered
 
     def _insert_kds_pictures(self, pictures: List[DecodedPicture], *, single_kds: bool = True) -> None:
         """Insert decoded pictures; track largest single-KDS picture count for the capacity floor."""
@@ -412,7 +523,7 @@ class FrameCache:
         entry = self._cache_entry_for_presentation_key(floor_key)
         frame = self.get(floor_key)
         resolved_time = entry.presentation_time_seconds if entry is not None else None
-        prev_key, next_key = self._lattice_neighbours(floor_key)
+        prev_key, next_key = self._step_lattice_neighbours(floor_key)
         return FrameResult(
             frame=frame,
             status=FrameRequestStatus.SUCCESS,
@@ -433,7 +544,7 @@ class FrameCache:
 
     def _protect_playhead_kds(self, floor_key: int) -> None:
         """Protect the KDS spanning the committed playhead (its prev/next neighbours) from eviction."""
-        prev_key, next_key = self._lattice_neighbours(floor_key)
+        prev_key, next_key = self._step_lattice_neighbours(floor_key)
         keys = [key for key in (prev_key, floor_key, next_key) if key is not None]
         with self._lock:
             self._protected_presentation_keys = keys
@@ -511,6 +622,8 @@ class FrameCache:
             self._frame_sizes.clear()
             self._current_memory_bytes = 0
             self._largest_gop_pictures = 0
+            self._segments.clear()
+            self._playhead_segment = None
 
     def prepare_for_decoder_close(self) -> None:
         """Stop background prefetch and detach the decoder before closing it (reload path).

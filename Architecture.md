@@ -53,10 +53,10 @@ flowchart TB
 | Pipeline layer | Owns | Must not (data authority) |
 |----------------|------|---------------------------|
 | **Foundation** | `VideoMetadata`, load/probe, shared enums | Comparison clock, decode, wx paint |
-| **L0** | Master **T**, **Δ**, navigable range, lattice-led step *intent* | Pictures, cache, demuxer |
+| **L0** | Master **T**, **Δ**, navigable range, step-lattice-led step *intent* | Pictures, cache, demuxer |
 | **L1** | `target_pts_ticks` per stream from (**T**, **Δ**) | Cache lookup, decode, wx |
 | **L2** | Delivery mode, `deliver_at_targets`, paired vs per-pane paint | Demuxer; CFR `int(t×fps)` for scheduling |
-| **L3** | KDS decode, `request_*`, lattice `prev`/`next`, prefetch ranges | Master **T**, **Δ**, wx |
+| **L3** | KDS decode, access plans, `request_*`, step lattice `prev`/`next`, prefetch ranges | Master **T**, **Δ**, wx |
 | **L4** | wx layout, bitmap paint, intent chrome vs pane overlay | CFR overlay at **T** while showing a different committed picture |
 
 **Verification / acceptance order:** Foundation → **L0** → **L1** → **L3** (KDS; prove with injected `target_pts_ticks`, no L2 required) → **L2** (orchestration; mock L3 early) → **L4** → Phase 12 integration.
@@ -73,8 +73,8 @@ Detailed contracts: *Layered position and delivery model* (L0–L4 subsections).
 
 | Component | Pipeline layer | Speaks in terms of | Must not |
 |-----------|----------------|-------------------|----------|
-| **VideoDecoder** | **L3** | **`seek_to_keyframe`**, **`fill_kds(n)`**; **`cover_pts_range`** maps bounded PTS interval → minimal KDS plan | UI, master **T**, **Δ**, eviction policy |
-| **FrameCache** | **L3** | **PTS frame requests** (picture at PTS ≤ target); chooses **`n`** for each `fill_kds` (typically **`n = 1`**, may batch **`n > 1`**); preview vs committed | Master **T**, sync **Δ**; demuxer access |
+| **VideoDecoder** | **L3** | **`seek_to_keyframe`**, **`fill_kds(n)`**; **`cover_pts_range`** maps bounded PTS interval → access plan + fill (see *Committed decode paths*) | UI, master **T**, **Δ**, eviction policy |
+| **FrameCache** | **L3** | **PTS frame requests** (picture at PTS ≤ target); **access plans** on committed miss; **`KdsSegment`** table + **step lattice** neighbours; preview vs committed | Master **T**, sync **Δ**; demuxer access |
 | **PrefillStrategy** | **L3** (ranges); held by **L2** | **Bounded PTS ranges** (`start_pts`…`end_pts`); window anchored at playhead, ahead or behind | KDS block counts (decoder maps range → KDS) |
 | **PlaybackController** | **L2** | Per-stream `target_pts_ticks`, delivery mode, `Optional[PrefillStrategy]` | Demuxer, KDS counts, CFR frame indices for scheduling |
 
@@ -89,7 +89,7 @@ This section is the **canonical walkthrough** of the target system (all layers).
 1. **KDS is the only decode shape** — `seek_to_keyframe` (preview or prime) and `fill_kds(n)` (committed and prefill). Every decoded picture is inserted in the cache under its PTS key.
 2. **One comparison clock** — master **T** + sync **Δ** (integer ticks). Float seconds exist only at UI boundaries (slider, REPL seek arguments).
 3. **Two PTS targets per event** — video 1 at **T**, video 2 at **T + Δ**. No shared PTS between files.
-4. **Delivery package per stream** — each `request_*` returns pixels, `presentation_key`, overlay time/ordinal, and `prev_presentation_pts` / `next_presentation_pts` from the cache lattice.
+4. **Delivery package per stream** — each `request_*` returns pixels, `presentation_key`, overlay time/ordinal, and `prev_presentation_pts` / `next_presentation_pts` from the **step lattice** on the playhead **`KdsSegment`** (not global resident-cache sort).
 5. **Independent pictures; paired paint only when seeking** — during **playback** and **frame step**, each pane paints on **its own** cadence (video 2 may update between video 1 paints). During **seeking** (scrub, release, coarse seek, load), both panes **paint together** at explicit per-stream PTS targets.
 6. **Pane truth = package; chrome truth = intent** — pane overlays describe **the displayed picture only** (time / ordinal / PTS from the delivery package), never master-clock intent alone.
 7. **Two decoders, two caches** — independent decode/fill per pane; no same-file shortcut (see *Independent decode per pane* in Specification.md).
@@ -110,10 +110,10 @@ sequenceDiagram
   TC->>PC: target_pts_v1, target_pts_v2
   PC->>FC1: request_committed or request_preview
   PC->>FC2: request_committed or request_preview
-  FC1->>VD1: seek_to_keyframe / fill_kds(n)
-  VD1-->>FC1: pictures in KDS
-  FC2->>VD2: seek_to_keyframe / fill_kds(n)
-  VD2-->>FC2: pictures in KDS
+  FC1->>VD1: access plan or preview seek
+  VD1-->>FC1: pictures + KdsSegment
+  FC2->>VD2: access plan or preview seek
+  VD2-->>FC2: pictures + KdsSegment
   FC1-->>PC: FrameResult package
   FC2-->>PC: FrameResult package
   PC->>UI: paint (paired on seek; per-pane on play/step)
@@ -128,15 +128,15 @@ sequenceDiagram
 | 3 | Scheduling | `target_pts_v1` ← **T**; `target_pts_v2` ← **T + Δ** (one PTS mapping per stream) |
 | 4 | `PlaybackController` | Choose delivery mode; `cancel_prefetch` on discrete step / drag start |
 | 5 | `FrameCache` ×2 | `request_committed(target)` or `request_preview(target)` per stream |
-| 6 | `VideoDecoder` ×2 | On miss: `seek_to_keyframe`; then `fill_kds(n)` until target or range covered (`n` from cache, usually **1**) |
-| 7 | `FrameCache` | Insert **all** pictures from each fill; compute package + `prev`/`next` from lattice |
+| 6 | `VideoDecoder` ×2 | On committed miss: run **access plan** (RAP seek + prime chain + playhead `fill_kds`); preview: `seek_to_keyframe` only |
+| 7 | `FrameCache` | Insert **all** pictures from each fill; record **`KdsSegment`** per burst; compute package + `prev`/`next` from **step lattice** on playhead segment |
 | 8 | `PlaybackController` | **Seek:** `deliver_at_targets` → paired paint when both packages ready. **Play/step:** per-stream `request_*` → paint each pane when ready |
 | 9 | `Application` / `VideoPane` | Bitmap + overlay from **each** package only |
-| 10 | Background | If `PrefillStrategy` not `None`, `prefetch_ranges` → bounded PTS ranges → `cover_pts_range` / `fill_kds` |
+| 10 | Background | If `PrefillStrategy` not `None`, `prefetch_ranges` → bounded PTS ranges → access plan per range (seek elision when forward) |
 
-### Lattice-led frame step (normative)
+### Step-lattice-led frame step (normative)
 
-Single-frame step uses the **reference stream** (video 1) presentation lattice when neighbours are known. **`TimelineController`** propagates/reconciles **T**; **`PlaybackController`** issues cache requests and paint only.
+Single-frame step uses the **reference stream** (video 1) **step lattice** (`prev`/`next` from the playhead **`KdsSegment`**) when neighbours are known. **`TimelineController`** propagates/reconciles **T**; **`PlaybackController`** issues cache requests and paint only.
 
 **Forward `.`** (**,** symmetric):
 
@@ -168,7 +168,7 @@ Video 2 never uses video 1’s `next`/`prev` PTS directly — only **T + Δ** in
 |------|---------|-----------|-------|---------|
 | **Seek / preview** | Slider drag | `deliver_at_targets` → `request_preview` / `seek_to_keyframe` | **Paired** | **`None`** |
 | **Committed continuous** | Play timer | Per-stream `request_committed` | **Per-pane** | Uni-directional power-of-2 chunks (matches play direction) |
-| **Committed discrete** | `,` / `.` | Per-stream `request_committed`; lattice-led V1 | **Per-pane** | Cancel prefetch; then prefill per **playback state** |
+| **Committed discrete** | `,` / `.` | Per-stream `request_committed`; step-lattice-led V1 | **Per-pane** | Cancel prefetch; then prefill per **playback state** |
 | **Seek / committed** | Release, ±10 s, load, REPL seek, paused sync | `deliver_at_targets` → frame-accurate PTS (`fill_kds`) | **Paired** | After delivery: **PAUSED** → bidirectional ±; **PLAYING** → uni-directional |
 
 ### What this replaces
@@ -210,13 +210,13 @@ There is **no** shared PTS space between files. The **comparison clock** is mast
 | **Playback** | Forward/reverse play timer | Per stream when that stream’s target PTS crosses its lattice | **Independent** — each pane paints when **its** committed picture is ready |
 | **Frame step** | `,` / `.` | Per stream at lattice-derived / **T + Δ** targets | **Independent** — same as playback |
 
-**Committed seek (release and jumps):** `request_committed` + `fill_kds` as needed so each pane shows the **frame-accurate** picture at the requested PTS (**last cached PTS ≤ target**), **not** keyframe-only. Drag preview remains keyframe-only (`request_preview` / `seek_to_keyframe` only).
+**Committed seek (release and jumps):** `request_committed` runs an **access plan** on miss so each pane shows the **frame-accurate** picture at the requested PTS (**last cached PTS ≤ target**), **not** keyframe-only. Drag preview remains keyframe-only (`request_preview` / `seek_to_keyframe` only).
 
-**Per-pane picture change:** Each pane receives the picture with **last cached PTS ≤ that stream’s target**. Because PTS lattices differ, video 2 may show a new picture while video 1 repeats (or the reverse). During **playback**, video 2 may **paint** on its own cadence as **T + Δ** crosses its next PTS tick **without** waiting for video 1 to paint. Pane overlays come from **each stream’s delivery package**, not a shared frame index.
+**Per-pane picture change:** Each pane receives the picture with **last cached PTS ≤ that stream’s target**. Because **per-stream PTS spacing** differs, video 2 may show a new picture while video 1 repeats (or the reverse). During **playback**, video 2 may **paint** on its own cadence as **T + Δ** crosses its next PTS tick **without** waiting for video 1 to paint. Pane overlays come from **each stream’s delivery package**, not a shared frame index.
 
-**Lattice-led frame step:** See *End-to-end strategy* — propagate **T** from V1 target PTS, derive V2 at **T + Δ**, reconcile once from V1 delivered PTS; fallback to one **video 1** nominal frame period when neighbours are unknown.
+**Step-lattice-led frame step:** See *End-to-end strategy* — propagate **T** from V1 target PTS, derive V2 at **T + Δ**, reconcile once from V1 delivered PTS; fallback to one **video 1** nominal frame period when neighbours are unknown.
 
-**Delivery package (`FrameResult` / `PaneSnapshot`):** Each successful cache response includes the delivered picture, `presentation_key` (PTS), anchor-relative time/ordinal for overlay, and **`prev_presentation_pts` / `next_presentation_pts`** (from the cache lattice after KDS fill — not a separate decoder “peek” on the hot path). UI pane truth is **only** this package; timeline chrome may show intent **T** in seconds.
+**Delivery package (`FrameResult` / `PaneSnapshot`):** Each successful cache response includes the delivered picture, `presentation_key` (PTS), anchor-relative time/ordinal for overlay, and **`prev_presentation_pts` / `next_presentation_pts`** (from the **step lattice** on the playhead **`KdsSegment`** after access-plan completion — not a separate decoder “peek” on the hot path). UI pane truth is **only** this package; timeline chrome may show intent **T** in seconds.
 
 **Intent vs display timing:** Set **T** (and derive both targets) **before** `request_committed` so KDS fills the correct destination. Pane overlays update from the package when delivery completes; intent chrome (slider) may follow **T** immediately or lag — pane metadata must never claim a newer instant than the committed bitmap.
 
@@ -298,7 +298,7 @@ For each loaded stream at current (**T**, **Δ**):
 
 **Committed delivery record (`PaneSnapshot` / `FrameResult`):** One atomic bundle per pane so **pixels and overlay metadata always describe the same picture** — no mixing intent **T**, scheduled target, and an older bitmap. Fields below map to `FrameResult` today; a dedicated `PaneSnapshot` type is optional sugar.
 
-**`deliver_at_targets(mode, target_pts_v1, target_pts_v2)` (normative for seeking):** `PlaybackController` entry point when the UI has **explicit** per-stream PTS targets from a **seek** gesture. Issues `request_preview` (keyframes-only scrub drag) or `request_committed` (release, ±10 s, load, REPL seek, paused **Δ**) on **each** cache, waits for both `FrameResult`s, then **paired paint** — both panes update in one UI cycle. **Release** and other committed seeks run `fill_kds` as needed for **frame-accurate** pictures at those PTS values. **Not** used for play timer ticks or frame step (those use per-pane paint).
+**`deliver_at_targets(mode, target_pts_v1, target_pts_v2)` (normative for seeking):** `PlaybackController` entry point when the UI has **explicit** per-stream PTS targets from a **seek** gesture. Issues `request_preview` (keyframes-only scrub drag) or `request_committed` (release, ±10 s, load, REPL seek, paused **Δ**) on **each** cache, waits for both `FrameResult`s, then **paired paint** — both panes update in one UI cycle. **Release** and other committed seeks run an **access plan** on miss for **frame-accurate** pictures at those PTS values. **Not** used for play timer ticks or frame step (those use per-pane paint).
 
 **Per-pane committed fields:**
 
@@ -307,8 +307,8 @@ For each loaded stream at current (**T**, **Δ**):
 | `pixels` | Decoded RGB buffer |
 | `presentation_key` | PTS ticks of delivered picture (`int(frame.pts)`); pane `Frame: N` shows this value |
 | `presentation_time_seconds` | Anchor-relative time of delivered picture |
-| `prev_presentation_pts` | Greatest cached PTS **strictly less** than delivered key (`None` if none) — from cache lattice |
-| `next_presentation_pts` | Least cached PTS **strictly greater** than delivered key (`None` if none / not yet decoded) |
+| `prev_presentation_pts` | Greatest PTS **strictly less** than delivered key (`None` if none) — from **step lattice** on playhead **`KdsSegment`** |
+| `next_presentation_pts` | Least PTS **strictly greater** than delivered key in playhead segment span (`None` if none / not yet decoded); at playhead `max_pts`, may come from next **retained** segment `min_pts` |
 | `scheduled_target_pts` | Layer 1 target (for diagnostics; may differ when stream lattice is sparse) |
 
 **Seek vs play:** seeking uses `deliver_at_targets` and **paired paint**; playback and frame step paint **each pane independently** when that stream’s package is ready (see *Paint timing: seek vs playback*).
@@ -318,10 +318,10 @@ For each loaded stream at current (**T**, **Δ**):
 | Mode | When | Cache read | Decoder work | Prefetch / cancel |
 |------|------|------------|--------------|-------------------|
 | **Keyframes-only** | Timeline slider **drag** (thumb moving) | Best cached PTS ≤ target (usually keyframe) | **`seek_to_keyframe` only** per jump — **no** `fill_kds` | **`PrefillStrategy = None`** — `cancel_prefetch`; no `prefetch_ranges` |
-| **Committed** | Play tick, frame step, slider **release**, load settle | Last cached PTS ≤ target after fill | `fill_kds` when KDS does not cover target | Prefill per **playback state** (§ *Prefill strategy*) |
-| **Continuous** (committed) | Timer while `PLAYING` | Committed read | Cache-only tick when KDS already covers target | Uni-directional power-of-2 chunks matching play direction |
-| **Discrete** (committed) | Frame step `,` / `.` | Committed read | `fill_kds` when needed | `cancel_prefetch` on entry; prefill per **playback state** after step |
-| **Jump** (committed) | ±10 s, load, sync refresh (paused), scrub **release** | Committed read | `seek_to_keyframe` + **`fill_kds`** at release position | Prefill per **playback state** after committed delivery |
+| **Committed** | Play tick, frame step, slider **release**, load settle | Last cached PTS ≤ target | **Access plan** on miss (Path N=1 or N>1); cache-only when playhead segment covers target | Prefill per **playback state** (§ *Prefill strategy*) |
+| **Continuous** (committed) | Timer while `PLAYING` | Committed read each tick | Cache-only when retained playhead segment covers target; else access plan on miss | Uni-directional power-of-2 chunks matching play direction; **paint when `presentation_key` changes** |
+| **Discrete** (committed) | Frame step `,` / `.` | Committed read | **Cache-only** when target in retained playhead segment; else access plan on miss | `cancel_prefetch` on entry; prefill per **playback state** after step |
+| **Jump** (committed) | ±10 s, load, sync refresh (paused), scrub **release** | Committed read | **Access plan** on miss at release position | Prefill per **playback state** after committed delivery |
 
 **Forbidden here:**
 
@@ -333,7 +333,7 @@ For each loaded stream at current (**T**, **Δ**):
 
 - **Intent chrome** (timeline slider, control-panel time) may reflect **T** immediately on navigation; float seconds are converted to master ticks once at the UI boundary.
 - **Pane overlay** must reflect the last delivery package only — metadata for **the picture on screen**, not master-clock intent **T** (preview drag may show rough keyframe metadata until **release**).
-- **Scheduling:** For play and seek, update **T** / **Δ**, derive **both** `target_pts_*`. **Seek** → `deliver_at_targets` (paired paint). **Play** → per-stream `request_committed`, paint when ready. **Frame step (PTS-first):** lattice V1 target → **propagate T** → V2 at **T + Δ** → deliver → **reconcile T** once from V1 delivered PTS; per-pane paint.
+- **Scheduling:** For play and seek, update **T** / **Δ**, derive **both** `target_pts_*`. **Seek** → `deliver_at_targets` (paired paint). **Play** → per-stream `request_committed`, paint when ready. **Frame step (PTS-first):** step-lattice V1 target → **propagate T** → V2 at **T + Δ** → deliver → **reconcile T** once from V1 delivered PTS; per-pane paint.
 - **Acyclic delivery:** Reconciliation or chrome updates must not re-issue `request_*` in the same user gesture or play/step event (Specification.md *Acyclic rule*).
 - **Pane metadata:** Update from each stream’s package when delivery completes; a pane may show a **new** picture or **repeat** the previous one independently of the other pane (see *Dual-stream comparison clock*).
 - **Keyframes-only** scrub shows the synchronous keyframe returned by `request_preview`; pane overlay describes **that** picture (rough, not frame-accurate) until **committed** delivery on release.
@@ -344,17 +344,17 @@ For each loaded stream at current (**T**, **Δ**):
 
 **Owns:** fulfilling **PTS frame requests**, KDS fills, keyframe-only preview decodes, and cache retention. **Only `VideoDecoder` touches the PyAV demuxer.** KDS primitives and normative APIs: *Keyframe-delimited sequence (KDS) decode model — L3*.
 
-**FrameCache is a PTS request service**, not a “prefill frame list” executor. Callers ask for a picture at a target PTS (committed or preview). The cache hits, or schedules the minimal KDS work to satisfy the request, inserts every picture the decoder produces, and returns a `FrameResult` that includes **lattice neighbours** for stepping and prefetch.
+**FrameCache is a PTS request service**, not a “prefill frame list” executor. Callers ask for a picture at a target PTS (committed or preview). On hit, return from cache. On committed miss, run **Path N=1** or **Path N>1** (*Committed decode paths and seek elision*). Inserts every picture the decoder produces, records **`KdsSegment`** per burst, and returns a `FrameResult` with **step lattice** neighbours.
 
 | Responsibility | Contract |
 |----------------|----------|
 | Cache key | `presentation_key` = stream PTS ticks (`int(frame.pts)`); integer equality for hit/miss |
-| **Committed request** | Picture with largest cached PTS ≤ `target_pts_ticks`; on miss, `seek_to_keyframe` + `fill_kds` until covered |
+| **Committed request** | Picture with largest cached PTS ≤ `target_pts_ticks`; on miss, **access plan** (Path N=1 or N>1) with seek elision |
+| **Committed cache hit** | Target PTS in **retained playhead `KdsSegment`** span → cache read only (no seek) |
 | **Preview / keyframes-only request** | Slider **drag**: `request_preview` runs **synchronously** — `seek_to_keyframe`, decode **only** the landing keyframe (KDS start), insert under PTS, return immediately; largest cached PTS ≤ target — **no** `fill_kds`; **`PrefillStrategy = None`** |
-| **Fill (on release only for scrub)** | `FrameCache` calls `fill_kds(n)` on **committed** paths (slider **release**, play, step, ±10 s seek, load); **`n`** is chosen by the cache (typically **`n = 1`**, optionally **`n > 1`** to batch) — inserts **every** picture in walked KDS(es) |
-| **Neighbours on return** | Every successful `FrameResult` carries `prev_presentation_pts` / `next_presentation_pts` from **observed** cache keys (not CFR `int(t×fps)`) |
-| **Background prefetch** | Only when `PrefillStrategy` is **not** `None`; see *Timeline slider scrub lifecycle* and *Prefill strategy* |
-| Retention | At least the KDS under the playhead; protect keys in active prefill ranges; capacity ≥ **1.5×–2×** the largest GOP (frame count) per stream; eviction must not break backward step within a retained KDS without refill |
+| **Neighbours on return** | Every successful `FrameResult` carries `prev_presentation_pts` / `next_presentation_pts` from **step lattice** on playhead `KdsSegment` |
+| **Background prefetch** | Only when `PrefillStrategy` is **not** `None`; access plan per uncached range — see *Prefill strategy* |
+| Retention | At least the **playhead `KdsSegment`** (full `pts_in_presentation_time_order`); prime/prefetch segments optional; protect keys in active prefill ranges; capacity ≥ **1.5×–2×** largest GOP (frame count) per stream |
 
 **Does not know:** master **T**; sync **Δ**; wx; overlay strings.
 
@@ -385,10 +385,10 @@ See *Keyframe-delimited sequence (KDS) decode model* for decoder primitives, req
 
 | User action | L0 | L1 | L2 mode | L4 |
 |-------------|----|----|---------|-----|
-| Play tick | **T** += wall-clock delta | per-stream PTS when lattice crosses | Continuous (committed) | **Per-pane paint** when each stream’s package ready |
+| Play tick | **T** += wall-clock delta | per-stream `target_pts` from **T** / **T+Δ** | Continuous (committed) | **Per-pane paint** when `presentation_key` changes (or first tick after seek); cache lookup each tick |
 | Frame step | PTS-first V1 target; reconcile **T** after V1 delivery | per-stream PTS | Discrete (committed) | **Per-pane paint** |
 | Scrub drag | **T** intent updates freely | `target_pts_*` | Keyframes-only seek | `deliver_at_targets` (preview) → **paired paint** (rough keyframe); prefill **None** |
-| Scrub release | **T** at release | `target_pts_*` | Jump (committed) | `fill_kds` → accurate pane; prefill per **playback state** |
+| Scrub release | **T** at release | `target_pts_*` | Jump (committed) | **Access plan** on miss → accurate pane; prefill per **playback state** |
 | Sync nudge | Change **Δ** | Recompute V2 target | Jump (committed) | Committed refresh of V2 at **T + Δ** (V1 unchanged) |
 
 ---
@@ -414,34 +414,225 @@ How to prove each pipeline layer in isolation. Normative layer definitions: *Pip
 | **Foundation** | File paths | `VideoMetadata`, load errors | **T**, **Δ**, decode | `tests/test_video_metadata.py`, `tests/test_media_loader.py` |
 | **L0** | Metadata, user **T** / **Δ** | Clamped **T**, effective range, step intent | Pictures, PTS cache keys | `tests/test_timeline_ticks.py` (clock/range) |
 | **L1** | L0 (**T**, **Δ**), metadata | `target_pts_ticks` per stream | Cache, decode, wx | `tests/test_presentation_ticks.py`, `tests/test_timeline_ticks.py` (PTS mapping) |
-| **L3** | Explicit `target_pts_ticks` (from L1 or test) | `FrameResult`, cache lattice | Master **T**, **Δ** | `tests/test_video_decoder.py`, `tests/test_frame_cache.py`, reference-frame bisect (below) |
+| **L3** | Explicit `target_pts_ticks` (from L1 or test) | `FrameResult`, step lattice | Master **T**, **Δ** | `tests/test_video_decoder.py`, `tests/test_frame_cache.py`, reference-frame bisect (below) |
 | **L2** | L1 targets, delivery mode | Committed packages, paint policy | Demuxer | `tests/test_playback_controller.py` (mock cache for pure L2; real cache for integration) |
 | **L4** | L2 callbacks, wx events | Bitmaps, intent chrome, overlays | CFR scheduling authority on pane overlay | `tests/test_video_pane.py`, `tests/test_application.py`, `tests/test_ui_controls.py`, REPL/integration |
 
 **L3 before L2:** `FrameCache` / `VideoDecoder` accept PTS targets directly. Prove KDS fills and selection rules without `PlaybackController`. L2 then wires L1 → L3 and enforces paired vs per-pane paint.
 
-### Reference-frame bisect labels (not pipeline L-numbers)
+### Reference-frame bisect (debug PNG dumps)
 
-[`tests/test_reference_frames_by_layer.py`](tests/test_reference_frames_by_layer.py) dumps PNGs per stack depth for frame-step debugging. Directory names use **bisect** indices, **not** pipeline L0–L4:
+[`tests/test_reference_frames_by_layer.py`](tests/test_reference_frames_by_layer.py) dumps PNGs per stack depth for frame-step debugging. **Only pipeline layers L0–L4** use `L` numbers elsewhere in this document. Bisect output directories use the **`bisect_*` prefix** — never `L0`–`L4` in directory names:
 
-| Bisect output dir | Pipeline layer | Meaning |
-|-------------------|----------------|---------|
-| `L0_schedule_ordinal` | L0 + L1 probe | Golden schedule ordinal (fresh decode per **T**; not L0-only) |
-| `L1_decoder_pts` | **L3** decoder | Direct KDS `fill_kds` / `seek_to_keyframe` |
-| `L2_cache_discrete_step` | **L3** cache | `request_committed` (discrete step) |
-| `L3_cache_continuous` | **L3** cache | Continuous play-tick `request_committed` |
-| `L4_playback_step` | **L2** | `PlaybackController.frame_step_forward` |
-| `L5_playback_after_prefill` | **L2** | Same after `deliver_current` + background prefetch |
+| Bisect output directory | Pipeline layer | What it exercises |
+|-------------------------|----------------|-------------------|
+| `bisect_schedule_ordinal` | L0 + L1 | Schedule ordinal probe (fresh decode per **T**; scheduling + PTS mapping) |
+| `bisect_decoder_pts` | **L3** decoder | Direct KDS `seek_to_keyframe` / `fill_kds` |
+| `bisect_cache_discrete_step` | **L3** cache | `request_committed` (discrete frame step) |
+| `bisect_cache_continuous` | **L3** cache | Continuous play-tick `request_committed` |
+| `bisect_playback_step` | **L2** | `PlaybackController.frame_step_forward` |
+| `bisect_playback_after_prefill` | **L2** | Same after `deliver_current` + background prefetch |
 
-**Follow-up (TODO Retire/hygiene):** Rename bisect dirs to `bisect_schedule`, `bisect_decoder`, … to avoid colliding with pipeline L-numbers. Regenerate dumps when goal-state KDS APIs land.
+Regenerate dumps when KDS/access-plan APIs change. Test harness directory names SHALL match this table (rename any older `L1_decoder_pts`-style paths).
 
 ---
 
 ## Keyframe-delimited sequence (KDS) decode model — L3
 
-**KDS (keyframe-delimited sequence):** pictures from one **keyframe** (inclusive) up to but not including the next keyframe in presentation order. PyAV does not expose codec CVS boundaries directly; KDS is defined operationally via `frame.key_frame` / first picture after seek.
+L3 separates three concepts that older docs conflated:
 
-**Building block:** all decode work fills the **cache** with one or more KDS. The UI never calls the demuxer; it issues **PTS frame requests** to `FrameCache`.
+| Layer | Role |
+|-------|------|
+| **KDS** (decoder primitive) | One keyframe (inclusive) → next keyframe (exclusive) in **forward decode walk**; `fill_kds(n)` batches *n* consecutive walks |
+| **Access plan** | Minimal seek + fill sequence to place picture **T** in cache; uses **keyframe lookback N** when open GOP requires it |
+| **`KdsSegment`** | Metadata for each completed `fill_kds` burst; **step lattice** neighbours come from the **playhead** segment’s presentation-time PTS list |
+
+### Problem and invariants
+
+**Problem:** The decoder emits pictures in **KDS decode-walk order** (B-frames; PTS not monotonic during a walk). Background prefetch can cache PTS values far ahead of the UI playhead. If stepping or play used **decode order** or **global cache key order** as authority, the UI would advance to the wrong picture (e.g. pair A: first `.` shows PTS **10** instead of **1**).
+
+**Product invariants (normative):**
+
+1. **Stepping and play authority** is **presentation-time order** on the **playhead `KdsSegment`** (`pts_in_presentation_time_order`). `.` / `,` and play-tick targets use `next_presentation_pts` / `prev_presentation_pts` from that list.
+2. **KDS decode-walk order** and **resident cache key order** are **never** stepping authority — even when prefetch has cached distant PTS values.
+3. **Committed display** uses inequality selection (last cached PTS ≤ target) after an **access plan** completes (or cache-only hit inside the retained playhead segment).
+4. **Pair A example (normative):** after stream-open at **T = 0**, first forward step must advance **0 → 1** in presentation-time order, not to a prefetched decode cursor (e.g. **10**).
+
+**KDS (keyframe-delimited sequence):** pictures from one **keyframe** (inclusive) up to but not including the next keyframe in **KDS decode-walk order** (demuxer forward decode; PTS is not monotonic in the walk). PyAV does not expose codec CVS boundaries directly; KDS is defined operationally via `frame.key_frame` / first picture after seek.
+
+**Building block:** decode work fills the **cache** via access plans that call `seek_to_keyframe` and `fill_kds`. The UI never calls the demuxer; it issues **PTS frame requests** to `FrameCache`.
+
+### Terminology: decode, access, and stepping
+
+| Term | Definition | Used for |
+|------|------------|----------|
+| **KDS decode-walk order** | Order pictures emerge during `fill_kds` (B-frames; PTS not monotonic in walk) | Decoder proofs, PyAV `container.decode` reference walks |
+| **Presentation-time order** | Strictly ascending stream PTS among pictures that exist | Chronology, comparison clock mapping |
+| **Step lattice** | `prev_presentation_pts` / `next_presentation_pts` = presentation-time adjacent PTS within **retained playhead `KdsSegment` span(s)** | `.` / `,` target selection, prefill neighbour endpoints |
+| **Resident cache keys** | Which PTS keys are currently in RAM (implementation detail) | Eviction, diagnostics — **must not** define step neighbours when gaps exist |
+| **Access plan** | RAP seek + prime chain (when **N > 1**) + playhead fill to cache picture **T** | `request_committed` on miss, stream-open Policy A |
+| **RAP** (random access point) | Keyframe `K[i]` where the forward decode chain for GOP containing **T** must start | `seek_to_keyframe(K[rap_index])` |
+
+**Retired wording:** “presentation lattice”; “cache lattice” when meaning step neighbours; treating one KDS fill as synonymous with random access or stepping authority.
+
+### Access plan execution and segment lifecycle
+
+For target PTS **T**, keyframe index list `K[0..]`, GOP index `i` where `K[i] ≤ T < K[i+1]`, and lookback **N** from `VideoMetadata.keyframe_lookback_max` (probe at load; **N = 1** for closed GOP normative media):
+
+| Phase | Action | `KdsSegment` produced | Stepping authority |
+|-------|--------|----------------------|-------------------|
+| **1 — Plan** | `rap_index = max(0, i − (N−1))`; count KDS walks from `rap_index` through GOP containing **T** | (none) | — |
+| **2 — RAP seek** | `seek_to_keyframe(K[rap_index])` | Preview path may insert landing keyframe only | No |
+| **3 — Prime chain** | When **N > 1**: `fill_kds(1)` for each KDS from `rap_index` .. `i−1` | One segment per burst, `role = prime` | No — decode scaffolding; may remain for retention |
+| **4 — Playhead fill** | `fill_kds(1)` on GOP `i` until picture at **T** cached | `role = playhead`, span contains **T** | **Yes** — `pts_in_presentation_time_order` drives step lattice |
+| **5 — Delivery** | `FrameResult` neighbours from **playhead** segment (and `min_pts` of next retained segment at boundary) | — | Active |
+
+**`fill_kds(n)` vs lookback N:** **N** is keyframe-index lookback backward from GOP(**T**). **`n`** in `fill_kds(n)` is consecutive KDS walks from the current demuxer anchor. An access plan may use one `fill_kds(k)` after a single seek when GOPs are consecutive, or successive `fill_kds(1)` calls — equivalent if demuxer state is preserved.
+
+**Normative sentence:** A `KdsSegment` is created per `fill_kds` burst; stepping and committed delivery at PTS **T** use the **playhead** segment only after the access plan for **T** has finished its **prime chain** (predecessor KDS when **N > 1**).
+
+### `KdsSegment` and PTS span
+
+Each completed `fill_kds` burst records:
+
+| Field | Meaning |
+|-------|---------|
+| `anchor_pts` | Landing keyframe PTS `K[j]` for this burst |
+| `keyframe_index` | Index `j` in `K[0..]` |
+| `min_pts`, `max_pts` | Span endpoints computed from **all** pictures in the burst (not assumed equal to `anchor_pts`) |
+| `pts_in_presentation_time_order` | Sorted unique PTS from the burst |
+| `plan_rap_pts` | `K[rap_index]` from the access plan that produced this burst |
+| `lookback_n` | **N** used by that plan (from metadata probe) |
+| `role` | `prime` (dependency-only) or `playhead` (lattice authority for **T**) |
+
+**Consecutive segments:** `max_pts(n) < min_pts(n+1)` on the presentation timeline (non-overlapping). Gaps at stream-open (skipped earlier GOP) are **not** overlap.
+
+**Neighbour rules:**
+
+1. **Within playhead segment:** `prev`/`next` = greatest/least PTS in `pts_in_presentation_time_order` strictly below/above playhead key.
+2. **At `max_pts` of playhead segment:** if segment `n+1` is retained, `next = min_pts(n+1)`; else miss → access plan / prefill.
+3. **Do not** merge overlapping spans — telemetry showing `min_pts(n+1) ≤ max_pts(n)` is unsupported mux (log / error).
+
+**Segment “ready” for stepping (three gates):**
+
+1. **Decode-valid** — prime chain completed with correct **N**.
+2. **Cached** — playhead segment PTS needed for stepping are resident under retention policy.
+3. **Lattice-active** — `FrameCache` designates the playhead segment; neighbours come from its `pts_in_presentation_time_order`.
+
+### Access plans and keyframe lookback N
+
+**Closed GOP (normative test media):** **`keyframe_lookback_max = 1`** — seek to GOP start containing **T**, one playhead `fill_kds` suffices after RAP seek (Path N=1).
+
+**Open GOP:** pictures in GOP `i` may reference pictures from GOP `i−1` (or further back). **`keyframe_lookback_max`** is the worst-case count of preceding keyframes required for correct decode across the file.
+
+**`VideoMetadata` fields:** `keyframe_pts_index: tuple[int, ...]`; `keyframe_lookback_max: int` (from load-time probe below).
+
+**Committed miss path:** `request_committed` SHALL run **Path N=1** or **Path N>1** via `access_plan_for` — never ad-hoc `seek_to_keyframe(T)` without an access-plan decision. When **N = 1**, Path N=1 still applies (with seek-elision rules).
+
+#### Keyframe lookback probe (load time)
+
+Run at `VideoMetadata.from_path` after building **`keyframe_pts_index`** `K[0..]` (strictly ascending sync-keyframe PTS from demuxer keyframe flags):
+
+| Phase | Action |
+|-------|--------|
+| **1 — Index** | Collect `K[0], K[1], …` from packet/keyframe scan (or first-decode fallback at `stream_start_pts`). |
+| **2 — Closed-GOP check** | For each GOP `i ≥ 1`, decode-walk from `K[i]` only (`seek_to_keyframe(K[i])` + `fill_kds(1)`). If every picture in GOP `i` decodes without referencing an earlier GOP, lookback for that GOP is **1**. |
+| **3 — Open-GOP escalation** | When GOP `i` fails with lookback 1, repeat with `rap_index = i − 2`, `i − 3`, … until decode succeeds or `rap_index = 0`. Record lookback count for that GOP. |
+| **4 — Aggregate** | `keyframe_lookback_max = max(lookback per GOP)`. Normative closed-GOP fixtures (pair A/B) SHALL yield **1**. |
+| **5 — Failure** | Overlapping segment spans, probe decode failure on a required asset → log and surface error; do not silently force **N = 1** on assets that failed open-GOP validation. |
+
+**Implementation scope without open-GOP fixture:** Path **N=1**, Policy A, step lattice, and all normative pair A/B tests are fully specified. Path **N>1** prime-chain behaviour is specified here and in *Committed decode paths*; integration proof requires an open-GOP sample in `tests/sample_data/` (see § *Foundation — Media Loading & Metadata*). Until that fixture exists, prime-chain tests remain skipped; closed-GOP implementation is not blocked.
+
+### Committed decode paths and seek elision
+
+Two **committed-decode paths** minimize unnecessary seeks under their constraints. **Frame step (`.` / `,`)** when the target PTS lies in the **retained playhead `KdsSegment`** is **cache-only** (no access plan, no seek) — the “structurally no miss” case.
+
+**Path selection:** `N = VideoMetadata.keyframe_lookback_max` from load-time probe (§ *Foundation — Media Loading & Metadata*). **N = 1** for normative closed-GOP fixtures.
+
+| Path | When | RAP index | Decode sequence |
+|------|------|-----------|-----------------|
+| **Path N=1** | `N = 1` (closed GOP) | `rap_index = i` where `K[i] ≤ T < K[i+1]` | RAP seek (if needed) → `fill_kds` until **T** cached |
+| **Path N>1** | `N > 1` (open GOP) | `rap_index = max(0, i − (N−1))` | RAP seek (if needed) → prime chain `fill_kds(1)` × (i − rap_index) → playhead `fill_kds` until **T** cached |
+
+**Stream-open Policy A:** `request_committed(stream_start_pts)` uses **Path N=1** with **`rap_index = 0`** (`K[0]`, first keyframe / file start), not demuxer-default `seek(0)` landing alone.
+
+**Stream-open delivery package (normative, pair A):** Policy A governs **which KDS is filled** (`K[0]`), not which key overrides inequality selection. After `request_committed(stream_start_pts)`:
+
+| Field | Pair A (normative) |
+|-------|-------------------|
+| `presentation_key` | `stream_start_pts` (**0**) — real PTS 0 or **stream anchor shim** when no picture ≤ anchor |
+| `prev_presentation_pts` | `None` |
+| `next_presentation_pts` | **1** — least real PTS above anchor in playhead segment |
+
+First forward `.` then targets `next_presentation_pts` (**1**), not a prefetched decode cursor.
+
+#### `access_plan_for` contract (normative API)
+
+**Owner:** `FrameCache` (L3). `VideoDecoder` exposes KDS primitives only.
+
+**Inputs:**
+
+| Input | Source |
+|-------|--------|
+| `target_pts` | Committed request target |
+| `keyframe_pts_index` | `VideoMetadata` (load-time probe) |
+| `keyframe_lookback_max` | `VideoMetadata` (probe; **1** for closed GOP) |
+| `stream_start_pts` | `VideoMetadata` |
+| `demuxer_anchor_pts` | `VideoDecoder.current_anchor_pts()` (optional; for seek elision) |
+| `policy_a` | `True` when `target_pts == stream_start_pts` |
+
+**Output:** ordered steps `(rap_pts, fill_kds_count, role)` where `role ∈ {prime, playhead}`:
+
+```
+plan = access_plan_for(T)
+gop_i = index i where K[i] ≤ T < K[i+1]
+if T == stream_start_pts: rap_index = 0  # Policy A
+else: rap_index = max(0, i - (N-1))
+steps = []
+for j in rap_index .. gop_i-1: steps.append(seek K[j] if needed, fill_kds(1), role=prime)
+repeat: fill_kds(1), role=playhead until picture at T cached (may span GOPs)
+```
+
+Each `fill_kds` burst records one **`KdsSegment`**. Only the final **playhead** segment containing **T** drives step lattice.
+
+**Preview (slider drag):** **Not** an access plan. `request_preview` → `seek_to_keyframe(target_pts)` + decode **only** the landing keyframe. No step-lattice authority; no prime chain.
+
+#### Seek elision (both paths)
+
+Skip `seek_to_keyframe` when **all** hold:
+
+1. Demuxer anchor PTS is already at the plan **RAP** `K[rap_index]` (or forward of it within the same access plan).
+2. Forward `fill_kds` from the current anchor can reach **T** without seeking **backward** (never seek backward when already primed ahead for the next KDS).
+3. **Extend-in-place:** when **T** is ahead within the current KDS and the demuxer has not passed the picture, extend `fill_kds(n)` forward — **no** seek.
+
+When elision applies, the access plan runs **fill only** from the current demuxer position.
+
+**Seek-elision decision table:**
+
+| Demuxer anchor vs RAP | Target **T** vs current KDS | Action |
+|----------------------|----------------------------|--------|
+| Before RAP | any | `seek_to_keyframe(RAP)` then fill |
+| At or after RAP, before **T** in same GOP | **T** not yet cached | `fill_kds` forward only (extend-in-place) |
+| At or after RAP | **T** already cached in playhead segment | **No decode** (cache-only) |
+| Ahead of RAP but before next plan RAP | committed miss to earlier **T** | **No backward seek** — run new access plan only if forward fill cannot reach **T** |
+
+**Pair A worked example (frame step in-segment):** playhead segment spans PTS 0…N; user presses `.` with target PTS 1 already in `pts_in_presentation_time_order` → `request_committed(1, lattice_target=True)` is **cache-only** (no seek, no `fill_kds`).
+
+#### Prime segment retention
+
+`KdsSegment` bursts with `role = prime` (Path N>1 scaffolding) may remain in cache under retention/eviction policy. Only the **`role = playhead`** segment drives **step lattice** neighbours. Background prefill may create additional segments (`role = prime` or dedicated prefetch role); they do not override playhead lattice.
+
+#### Prefill and `cover_pts_range`
+
+Each **uncached** PTS range from `PrefillStrategy` is filled via the same access-plan + seek-elision machinery as `request_committed`, starting at `range.start_pts` (or the first uncached PTS in the range) with lookback **N**. Range-to-range: if the demuxer remains at or forward of the next range’s RAP, elide seek and continue forward fill. Prefill SHALL NOT issue independent bare seek chains per nominal-period miss; neighbour endpoints prefer **step lattice** when known.
+
+See also *Access plan execution and segment lifecycle* (phase table) and *Prefill strategy*.
+
+### Step lattice
+
+`prev_presentation_pts` / `next_presentation_pts` on each delivery package SHALL be presentation-time neighbours within the **playhead `KdsSegment`** (and next retained segment at boundary). Prefill strategy uses the same neighbours for range endpoints when known.
+
+Stepping without re-seek when **T** lies in a retained playhead segment’s span. Random access to a new **T** always runs an access plan first.
 
 ### Data flow
 
@@ -458,8 +649,8 @@ flowchart LR
   PC --> PS
   PS -->|PTS ranges + direction| FC1
   PS -->|PTS ranges + direction| FC2
-  FC1 -->|seek_to_keyframe / fill_kds| VD1
-  FC2 -->|seek_to_keyframe / fill_kds| VD2
+  FC1 -->|access plan or preview| VD1
+  FC2 -->|access plan or preview| VD2
   VD1 -->|pictures in walked KDS| FC1
   VD2 -->|pictures in walked KDS| FC2
   FC1 -->|FrameResult + prev/next PTS| PC
@@ -470,7 +661,7 @@ flowchart LR
 
 | Request kind | When | Decoder work | Returned picture |
 |--------------|------|--------------|------------------|
-| **Committed** | Play tick, frame step, scrub **release**, ±10 s seek, load | `fill_kds` as needed after optional `seek_to_keyframe` | Last cached PTS ≤ `target_pts_ticks` |
+| **Committed** | Play tick, frame step, scrub **release**, ±10 s seek, load | **Access plan** on miss (`seek_to_keyframe` + prime chain + `fill_kds`); cache hit when playhead segment covers target | Last cached PTS ≤ `target_pts_ticks` |
 | **Preview (keyframes-only)** | Timeline slider **drag** (thumb moving) | **Synchronous** `request_preview` → `seek_to_keyframe` only — **no** `fill_kds` | Last cached PTS ≤ target (the landing keyframe at KDS start) |
 
 ### Timeline slider scrub lifecycle
@@ -486,7 +677,7 @@ Normative behaviour for the bottom timeline slider (wx slider thumb drag vs rele
 | Phase | User action | Decode | Cache contents | PrefillStrategy |
 |-------|-------------|--------|----------------|-----------------|
 | **Drag** | Thumb moving; intent **T** updates | **`deliver_at_targets`** (preview) → sync **`seek_to_keyframe`** per stream (landing keyframe only) | Keyframe PTS keys for visited positions; **no** full KDS | **`None`** — `cancel_prefetch()` on drag start; **paired paint** |
-| **Release** | Mouse up / thumb settled (after drag or click) | **`deliver_at_targets`** (committed) → `seek_to_keyframe` if needed, then **`fill_kds`** until each stream’s **frame-accurate** picture at slider PTS is available (**last cached PTS ≤ target**, not keyframe-only) | Full KDS(es) at target inserted under PTS keys | **Paired paint**; attach prefill per **playback state** |
+| **Release** | Mouse up / thumb settled (after drag or click) | **`deliver_at_targets`** (committed) → **access plan** on miss until each stream’s **frame-accurate** picture at slider PTS (**last cached PTS ≤ target**, not keyframe-only) | Playhead + prime `KdsSegment` pictures under PTS keys | **Paired paint**; attach prefill per **playback state** |
 | **After release** | Play, step, another release | Committed / continuous paths | Grows via background prefill | **PLAYING:** uni-directional; **PAUSED:** bidirectional ± |
 
 **Application wiring:** `TimelineSlider` must distinguish **drag** events from **release** (e.g. track thumb tracking vs `EVT_SCROLL_THUMBRELEASE` / equivalent). Drag → `PlaybackController` preview/keyframes-only path only. Release → committed path + attach prefill per **playback state**. Programmatic slider updates during playback must not enter keyframes-only mode.
@@ -496,10 +687,10 @@ On **every** successful response, `FrameResult` includes:
 | Field | Meaning |
 |-------|---------|
 | `presentation_key` | PTS ticks of the delivered picture |
-| `prev_presentation_pts` | Greatest **cached** PTS strictly less than `presentation_key`, or `None` |
-| `next_presentation_pts` | Least **cached** PTS strictly greater than `presentation_key`, or `None` |
+| `prev_presentation_pts` | Greatest PTS strictly less than `presentation_key` in **step lattice** (playhead `KdsSegment`), or `None` |
+| `next_presentation_pts` | Least PTS strictly greater than `presentation_key` in **step lattice**, or `None` |
 
-Neighbours reflect the **cache lattice** (including pictures inserted during the last `fill_kds`). **Lattice-led frame step** on video 1 and the **power-of-2 chunked** prefill strategy use `next_presentation_pts` / `prev_presentation_pts` instead of CFR `int(t × fps)` when present; fall back to nominal frame-period ticks when `None`.
+Neighbours reflect the **step lattice** on the playhead **`KdsSegment`** after access-plan completion. **Step-lattice-led frame step** on video 1 and the **power-of-2 chunked** prefill strategy use `next_presentation_pts` / `prev_presentation_pts` instead of CFR `int(t × fps)` when present; fall back to nominal frame-period ticks when `None`.
 
 ### Decoder primitives (`VideoDecoder`)
 
@@ -509,17 +700,17 @@ Only `VideoDecoder` holds demuxer state. On **open / first use**, position at th
 |-----------|----------|
 | **`seek_to_keyframe(target_pts)`** | Demuxer seek to keyframe with PTS ≤ `target_pts`. Decode **only that keyframe** into cache. Set **anchor** = that keyframe PTS. **Do not** decode the rest of the KDS — demuxer stays at the KDS start for a subsequent `fill_kds`. Used for preview scrub and as the first step before a committed fill. |
 | **`fill_kds(n, start_pts=None)`** | From `start_pts` or current anchor/demuxer position, decode forward through **`n` complete KDS**, returning every picture for cache insertion. After each KDS, anchor advances to the **next** keyframe. **`n` is supplied by `FrameCache`** (typically **`n = 1`**; may pass **`n > 1`** to batch). |
-| **`cover_pts_range(start_pts, end_pts)`** (decoder implementation detail) | Given a **bounded inclusive** PTS interval, compute the minimal `seek_to_keyframe` + `fill_kds` plan so every picture with PTS in **`start_pts`…`end_pts`** is decoded. **Only the decoder** translates a PTS range into KDS count and seek plan; callers pass bounded ranges from prefill or committed fill policy. |
+| **`cover_pts_range(start_pts, end_pts)`** (decoder / cache cooperation) | Fill every picture with PTS in **`start_pts`…`end_pts`**. Delegates to the same **access-plan + seek-elision** machinery as `request_committed`, starting at `start_pts` (or first uncached PTS in range) with lookback **N**. Used by background prefill; not a separate bare-seek API. |
 
 | Situation | Plan |
 |-----------|------|
-| `start_pts=None` | Continue from current demuxer position (must be at first keyframe on load). |
-| Target ahead **within** current KDS | Extend `n` so forward decode reaches the picture — **no** seek. |
-| Target **outside** current KDS | `seek_to_keyframe` then `fill_kds` until the range (or committed target) is covered. |
+| `start_pts=None` | Continue from current demuxer position (must be at RAP or forward within active plan). |
+| Target ahead **within** current KDS | Extend `fill_kds(n)` forward — **no** seek (seek elision). |
+| Target **outside** current KDS / cache miss | New **access plan** (Path N=1 or N>1) with seek elision when demuxer already at or forward of RAP. |
 
 ### Prefill strategy (power-of-2 chunked PTS ranges)
 
-**PrefillStrategy has no KDS insight.** It yields an **ordered list** of **bounded inclusive PTS ranges** (`start_pts`…`end_pts` in stream ticks). **`FrameCache`** calls `prefetch_ranges(strategy, decoder)` only when strategy is **not** `None`; the decoder maps each range via `cover_pts_range` / `fill_kds(n)`.
+**PrefillStrategy has no KDS insight.** It yields an **ordered list** of **bounded inclusive PTS ranges** (`start_pts`…`end_pts` in stream ticks). **`FrameCache`** calls `prefetch_ranges(strategy, decoder)` only when strategy is **not** `None`; each uncached range is filled via **access plan + seek elision** (same paths as committed miss). Neighbour endpoints for chunk boundaries prefer **step lattice** `prev`/`next` when known.
 
 **Chunk sizes (nominal frame periods per stream):** `1, 2, 4, 8, 16, 32, 64` (2⁰…2⁶). Ranges are emitted in **priority order** (nearest first). Boundaries use `nominal_frame_period_pts_ticks(metadata)` from the anchor `presentation_key`; first forward chunk starts at `next_presentation_pts` when known, else `anchor + step`.
 
@@ -545,7 +736,7 @@ Later strategies may extend chunk sizes or add KDS-aware scheduling; they still 
 
 | Method | Role |
 |--------|------|
-| `request_committed(target_pts_ticks) -> FrameResult` | Synchronous UI path: satisfy committed selection rule; fill via KDS when needed |
+| `request_committed(target_pts_ticks) -> FrameResult` | Synchronous UI path: satisfy committed selection rule; run **access plan** on miss |
 | `request_preview(target_pts_ticks) -> FrameResult` | Slider **drag**: keyframes-only (`seek_to_keyframe` only) |
 | `prefetch_ranges(strategy, decoder)` | Background KDS fill for strategy’s PTS ranges; **`strategy` must not be `None`** |
 | `cancel_prefetch()` | Stop background fill — call at slider **drag** start and before discrete committed navigation |
@@ -554,11 +745,11 @@ Legacy `request_prefill_frame` / per-frame generator lists are **not** part of t
 
 ### Backward navigation
 
-There is **no** reverse demux. Backward step and reverse play use **cache-only** reads when `prev_presentation_pts` is populated. On miss, `seek_to_keyframe` + `fill_kds` over a **backward** prefill PTS range, then committed read.
+There is **no** reverse demux. Backward step and reverse play use **cache-only** reads when `prev_presentation_pts` is populated from the **step lattice**. On miss, run an **access plan** at the backward prefill range start (Path N=1 or N>1, with seek elision), then committed read.
 
 ### Memory / retention
 
-Retention policy shall keep at least the **KDS containing the current committed position** and keys covered by active prefill ranges. **Cache capacity** for each stream shall be maintained at at least **1.5×** (target **2×**) the **largest GOP** in that stream, measured in **picture count** (frames per keyframe-delimited sequence), so one full KDS plus headroom can remain resident during forward/backward navigation. Long-GOP assets may still stress memory; the multiplier is the normative floor, not a hard upper bound on total cache size.
+Retention policy shall keep at least the **playhead `KdsSegment`** (full `pts_in_presentation_time_order` for stepping) and keys covered by active prefill ranges. **Cache capacity** for each stream shall be maintained at at least **1.5×** (target **2×**) the **largest GOP** in that stream, measured in **picture count** (frames per keyframe-delimited sequence), so one full KDS plus headroom can remain resident during forward/backward navigation. Long-GOP assets may still stress memory; the multiplier is the normative floor, not a hard upper bound on total cache size.
 
 ---
 
@@ -576,7 +767,7 @@ Specification.md defines product behaviour; *Layered position and delivery model
 | Pane overlay frame label | **Committed** ordinal or time-derived label from `PaneSnapshot` only |
 | Prefill neighbours | `prev_presentation_pts` / `next_presentation_pts` on last `FrameResult`; prefill strategy extends **PTS ranges** ahead or behind |
 
-**Requirement:** `FrameResult.presentation_key` is the delivered picture’s PTS. Pane overlay time/ordinal always describe **that delivered picture** (not master-clock intent **T**). When sparse lattices cause delivered key &lt; scheduled target, the pane **repeats** or shows that earlier picture while intent **T** may already reflect the step target; after lattice-led step, reconcile **T** from video 1’s delivered PTS. The other pane may still change picture on the same event if its lattice crossed a new PTS.
+**Requirement:** `FrameResult.presentation_key` is the delivered picture’s PTS. Pane overlay time/ordinal always describe **that delivered picture** (not master-clock intent **T**). When sparse step lattices cause delivered key &lt; scheduled target, the pane **repeats** or shows that earlier picture while intent **T** may already reflect the step target; after step-lattice-led step, reconcile **T** from video 1’s delivered PTS. The other pane may still change picture on the same event if its lattice crossed a new PTS.
 
 ### Frame delivery by user action
 
@@ -593,11 +784,11 @@ Specification.md defines product behaviour; *Layered position and delivery model
 
 **Discrete (committed):** `cancel_prefetch` before `request_committed` so a fill does not leave the demuxer far ahead of the UI target.
 
-**Continuous (committed):** play ticks use **cache-only** reads when the playhead KDS already contains `target_pts`; background `prefetch_ranges` must not block the tick path.
+**Continuous (committed):** play ticks use **cache-only** reads when the **retained playhead `KdsSegment`** already contains `target_pts`; background `prefetch_ranges` must not block the tick path.
 
 **Keyframes-only scrub:** drag may call `request_preview` often; only one keyframe per seek; **no** `fill_kds` and **no** prefill until release.
 
-**Scrub release:** `deliver_at_targets` (committed) runs `fill_kds` for **frame-accurate** pictures at slider PTS; **paired paint**; then `prefetch_ranges` per **playback state** (bidirectional ± if **PAUSED**).
+**Scrub release:** `deliver_at_targets` (committed) runs **access plan** on miss for **frame-accurate** pictures at slider PTS; **paired paint**; then `prefetch_ranges` per **playback state** (bidirectional ± if **PAUSED**).
 
 ### Stream anchor priming (L3)
 
@@ -608,13 +799,13 @@ When Layer 1 maps **T = 0** (or Stop / load) to `target_pts_ticks == metadata.st
 | Condition | Meaning |
 |-----------|---------|
 | `target_pts_ticks == stream_start_pts` | Stream-open anchor only — not arbitrary mid-timeline PTS |
-| After `fill_kds` (committed) or `seek_to_keyframe` insert (preview) | Immediate segment from that request |
+| After access-plan playhead segment (committed) or `seek_to_keyframe` insert (preview) | Immediate segment from that request |
 | No floor | `_best_cached_presentation_key_at_or_before(target)` is `None` |
 | Cache non-empty | At least one picture from that segment |
 | Anchor not already keyed | `stream_start_pts` not already in cache |
 | `min(cached PTS) > stream_start_pts` | Real pictures start strictly above the anchor |
 
-**Action (`FrameCache._maybe_insert_stream_anchor_shim`):** `put(stream_start_pts, copy of raster at min PTS, presentation_time_seconds=0.0)`. Lattice: `prev=None`, `next=min real PTS`.
+**Action (`FrameCache._maybe_insert_stream_anchor_shim`):** `put(stream_start_pts, copy of raster at **first playhead burst’s `KdsSegment.min_pts`**`, presentation_time_seconds=0.0)`. Lattice: `prev=None`, `next=min real PTS`.
 
 **Non-goals:** Does not change floor selection for targets between sparse lattice points; does not synthesize when fill returns zero pictures; does not apply when the user seeks to a non-anchor PTS that happens to sit below all cached pictures (those remain `OUT_OF_RANGE`).
 
@@ -628,8 +819,8 @@ Legacy numbered sections below retain full detail; **pipeline layer** is the aut
 |---------------------|----------------|------------|
 | 2) Media Loading & Metadata | **Foundation** | Metadata, probes, errors |
 | 5) Sync & Timeline Controller | **L0 + L1** | Tick math, effective range, `target_pts_*` |
-| 3) Decode Engine | **L3** (KDS) | `seek_to_keyframe`, `fill_kds`, PTS ruler |
-| 4) Frame Cache & Prebuffer, 4a) Prefill Strategy | **L3** (+ strategy held by L2) | `request_*`, `prefetch_ranges`, lattice |
+| 3) Decode Engine | **L3** (KDS) | `seek_to_keyframe`, `fill_kds`, access plans, PTS ruler |
+| 4) Frame Cache & Prebuffer, 4a) Prefill Strategy | **L3** (+ strategy held by L2) | `request_*`, `prefetch_ranges`, step lattice |
 | 6) Playback & Stepping Controller | **L2** | Modes, paired vs per-pane paint |
 | 1) Application Shell & Composition | **L4** | Timer, scrub lifecycle, wiring |
 | Script REPL | **L4** (automation) | Committed seek/step protocols |
@@ -659,7 +850,7 @@ Legacy numbered sections below retain full detail; **pipeline layer** is the aut
 - **Timeline slider (normative):**
   - **Drag start:** `cancel_prefetch()`; set prefill strategy to **`None`** for both caches. If **PLAYING**, remember play direction and enter **PAUSED** (**T** unchanged).
   - **While dragging:** update intent **T**; `deliver_at_targets` (preview) — rough keyframe per stream; **paired paint**.
-  - **Release:** `deliver_at_targets` (committed) at release **T** — **frame-accurate** PTS per stream (`fill_kds` as needed); **paired paint**; then attach prefill per **playback state** (`STOPPED` → **`None`**; `PAUSED` → bidirectional ±; `PLAYING` → uni-directional matching direction).
+  - **Release:** `deliver_at_targets` (committed) at release **T** — **frame-accurate** PTS per stream (**access plan** on miss); **paired paint**; then attach prefill per **playback state** (`STOPPED` → **`None`**; `PAUSED` → bidirectional ±; `PLAYING` → uni-directional matching direction).
   - **After release if was playing before drag:** resume **PLAYING** in the prior direction from release **T**.
   - Keyboard ±10 s seek: committed delivery + prefill per **playback state** (not keyframes-only).
   - While **playing**, programmatic slider refresh from the controller must **not** enter keyframes-only mode (no conflation with user drag).
@@ -712,8 +903,8 @@ Use these string constants (and builders) in automated tests — do not hard-cod
 | `stop` | Same as UI **Stop**: `PlaybackController.stop()` (**T** = 0), slider + pane refresh at start; **no** `invalidate()` |
 | `offset-relative N` | sync Δ += N **video 1** frame periods (±1 UI buttons × \|N\|) |
 | `offset-absolute N` | set sync **Δ** to N **video 1** frame-equivalents |
-| `seek-relative S` | **Committed** seek: float seconds → master **T** → per-stream `target_pts_ticks` → `request_committed` (fill KDS for that PTS, last cached PTS ≤ target) — same as keyboard ±10 s |
-| `seek-absolute S` | **Committed** seek to absolute timeline seconds (float → **T** → PTS → KDS fill → committed picture from cache), not keyframe-only preview |
+| `seek-relative S` | **Committed** seek: float seconds → master **T** → per-stream `target_pts_ticks` → `request_committed` (**access plan** on miss; last cached PTS ≤ target) — same as keyboard ±10 s |
+| `seek-absolute S` | **Committed** seek to absolute timeline seconds (float → **T** → PTS → **access plan** on miss → committed picture from cache), not keyframe-only preview |
 | `info` | Multiline snapshot (overlays + sliders); no video required |
 | `quit` | Exit application |
 
@@ -748,6 +939,9 @@ Automated suites set `RUN_GUI_INTEGRATION=1` to enable GUI integration tests. I/
 - file selection
 - validation
 - probing via PyAV (duration, fps, coded dimensions, pixel format, total_frames, time_base, sample/display aspect metadata)
+- **Keyframe index and lookback probe (normative):** at `VideoMetadata.from_path`, build **`keyframe_pts_index`** and run the **lookback probe** (see *Keyframe lookback probe (load time)* under *Access plans and keyframe lookback N*). Normative closed-GOP fixtures SHALL yield **`keyframe_lookback_max = 1`**.
+- **Open-GOP test fixture:** prime-chain integration tests require an open-GOP sample in `tests/sample_data/` (not yet present). Until added, `test_open_gop_access_plan_fills_prime_chain_before_playhead` remains skipped. Closed-GOP implementation (Path N=1, step lattice, Policy A) does not depend on this fixture.
+- L3 access plans consume **`keyframe_pts_index`** and **`keyframe_lookback_max`** — see *Committed decode paths and seek elision* and *Access plans and keyframe lookback N*.
 - user-facing errors for unsupported formats.
 #### Testability
 - unit tests with known media samples from `tests/sample_data/`
@@ -762,7 +956,7 @@ Automated suites set `RUN_GUI_INTEGRATION=1` to enable GUI integration tests. I/
 - **own the demuxer exclusively** — no other subsystem seeks or decodes
 - **`seek_to_keyframe(target_pts)`:** demuxer seek; decode **only** the landing keyframe; leave demuxer at the start of that KDS (preview scrub and committed priming)
 - **`fill_kds(n, start_pts=None)`:** decode `n` full KDS forward (`n` from **FrameCache**, typically **1**); return **every** picture for cache insertion under its PTS key
-- **`cover_pts_range(start_pts, end_pts)`** (decoder detail): plan minimal seek + `fill_kds` for a **bounded inclusive** PTS interval — **only** the decoder maps ranges to KDS counts
+- **`cover_pts_range(start_pts, end_pts)`** (cache/decoder): fill bounded PTS interval via **access plan + seek elision** per *Committed decode paths* — same machinery as `request_committed`, not a separate bare-seek API
 - decode to NumPy arrays; treat metadata `fps` as auxiliary (labels, nominal step size when `next`/`prev` PTS are unknown), not as the time→picture law
 #### Testability
 - unit tests on deterministic sample clips keyed by PTS
@@ -772,17 +966,17 @@ Automated suites set `RUN_GUI_INTEGRATION=1` to enable GUI integration tests. I/
 
 **Thread safety:** PyAV/FFmpeg are not thread-safe per container. All `VideoDecoder` entry points for a given instance must be serialized (e.g. lock in `FrameCache` around decode calls).
 
-**Decoder/Cache contract:** `FrameCache` issues `seek_to_keyframe` / `fill_kds` / range coverage; owns retention and request priority. The decoder does not choose eviction, master timeline, or prefill direction. Every picture produced during a fill is handed to `FrameCache` for insertion.
+**Decoder/Cache contract:** `FrameCache` issues access plans (via `seek_to_keyframe` / `fill_kds` primitives) and range coverage; owns retention and request priority. The decoder does not choose eviction, master timeline, or prefill direction. Every picture produced during a fill is handed to `FrameCache` for insertion and **`KdsSegment`** recording.
 
 ### L3 — 4) Frame Cache & Prebuffer
 #### Responsibilities
 - **Fulfill PTS frame requests** (`request_committed`, `request_preview`) — the only UI-facing decode entry points
 - store decoded pictures keyed by **`presentation_key`** (PTS ticks only—not float seconds or CFR indices)
-- on every successful request, return **`prev_presentation_pts`** and **`next_presentation_pts`** from the cache lattice
+- on every successful request, return **`prev_presentation_pts`** and **`next_presentation_pts`** from the **step lattice** on the playhead **`KdsSegment`**
 - **Preview / keyframes-only (slider drag):** synchronous `seek_to_keyframe` only (landing keyframe at KDS start → cache → return); **no** `fill_kds`; **`PrefillStrategy = None`**
-- **Committed (release, play, step, seek):** last cached PTS ≤ target; **`fill_kds`** on scrub **release** fills the full KDS at the target
+- **Committed (release, play, step, seek):** last cached PTS ≤ target; on miss, **access plan** (Path N=1 or N>1); cache-only when playhead segment covers target
 - background **`prefetch_ranges`** only when strategy is not `None` (forward default after release; backward after reverse navigation)
-- minimum retention: KDS under playhead + keys in active prefill ranges; capacity floor **≥ 1.5×** (target **2×**) largest GOP picture count per stream
+- minimum retention: **playhead `KdsSegment`** + keys in active prefill ranges; capacity floor **≥ 1.5×** (target **2×**) largest GOP picture count per stream
 - LRU eviction; protected keys come from the **current** prefill strategy only (L2 biases strategy toward playhead; L3 cache is unbiased)
 - memory bounds; UI-first preemption at decode boundaries
 - request cancellation when navigation changes
@@ -797,8 +991,8 @@ Automated suites set `RUN_GUI_INTEGRATION=1` to enable GUI integration tests. I/
 Navigation does **not** call `invalidate()`. Stop refresh at **T** = 0 may be a cache hit.
 
 #### Performance goals (product)
-- **Committed** play and frame-step are **cache-only** when `target_pts` lies in a filled KDS
-- **Keyframes-only** scrub: one keyframe per drag event — **no** `fill_kds` on drag; full KDS only on **release**
+- **Committed** play and frame-step are **cache-only** when `target_pts` lies in the **retained playhead `KdsSegment`**
+- **Keyframes-only** scrub: one keyframe per drag event — **no** `fill_kds` on drag; committed **access plan** on release when needed
 - **Backward** step/play: cache hits when backward prefill range or prior forward fills populated `prev_presentation_pts`
 - **Read-ahead / read-behind:** power-of-2 chunked PTS strategy fills ranges ahead (forward play), behind (reverse play), or alternating ± while **PAUSED**
 
@@ -807,8 +1001,8 @@ Navigation does **not** call `invalidate()`. Stop refresh at **T** = 0 may be a 
 - **Request path (main thread):**
   1. `request_committed(target_pts)` or `request_preview(target_pts)`
   2. Cache lookup: last key ≤ target
-  3. On miss: preview → **synchronous** `seek_to_keyframe` only (insert keyframe, return); committed → `seek_to_keyframe` + `fill_kds` / `cover_pts_range` as needed
-  4. Insert every picture the decoder returns; compute `prev`/`next` from sorted cache keys
+  3. On miss: preview → **synchronous** `seek_to_keyframe` only; committed → **access plan** (`seek_to_keyframe` + prime chain + `fill_kds` as needed)
+  4. Insert every picture the decoder returns; record **`KdsSegment`**; compute `prev`/`next` from **step lattice**
   5. Return `FrameResult`
 - **Prefetch path (background thread):**
   1. `prefetch_ranges(strategy, decoder)` reads `strategy.prefill_ranges()` → list of `(start_pts, end_pts)` + direction
@@ -830,8 +1024,8 @@ Navigation does **not** call `invalidate()`. Stop refresh at **T** = 0 may be a 
 
 - `presentation_key` — delivered picture PTS ticks; pane `Frame: N` and REPL `committed_f*` show this value
 - `presentation_time_seconds` — overlay time from delivered PTS / time_base
-- `prev_presentation_pts: Optional[int]` — greatest cached PTS &lt; `presentation_key` (lattice-led step / backward prefill)
-- `next_presentation_pts: Optional[int]` — least cached PTS &gt; `presentation_key` (lattice-led step / forward prefill)
+- `prev_presentation_pts: Optional[int]` — greatest PTS &lt; `presentation_key` in **step lattice** (step-lattice-led step / backward prefill)
+- `next_presentation_pts: Optional[int]` — least PTS &gt; `presentation_key` in **step lattice** (step-lattice-led step / forward prefill)
 - `frame: Optional[np.ndarray]`
 - `status: FrameRequestStatus` (`SUCCESS`, `CANCELLED`, `DECODE_ERROR`, `SEEK_ERROR`, `OUT_OF_RANGE`)
 - `error: Optional[Exception]`
@@ -884,7 +1078,7 @@ The strategy does **not** call the demuxer.
 
 #### Testability
 - forward vs reverse range endpoints from synthetic `prev`/`next` on `FrameResult`
-- range boundaries with unlike-fps PTS lattices
+- range boundaries with unlike-fps **per-stream PTS spacing**
 - deterministic range list for reconstruction of protected keys
 
 ### L0+L1 — 5) Sync & Timeline Controller
@@ -913,7 +1107,7 @@ The strategy does **not** call the demuxer.
 - keeps both streams aligned in **comparison time** (**T**, **Δ**) while allowing **independent paint cadence** during play/step
 - **Delivery orchestration** (see *Layer 2* — `deliver_at_targets` for seeks):
   - **Committed continuous (play):** `tick()` advances **T**; per-stream `request_committed` when needed; **per-pane paint** (video 2 on its own cadence).
-  - **Committed discrete (step):** `cancel_prefetch` → per-stream `request_committed`; **per-pane paint**; lattice-led V1 targets.
+  - **Committed discrete (step):** `cancel_prefetch` → per-stream `request_committed`; **per-pane paint**; step-lattice-led V1 targets.
   - **Seek preview:** scrub drag → `deliver_at_targets` (preview); `cancel_prefetch`; strategy **`None`**.
   - **Seek committed:** scrub **release**, load, ±10 s seek, REPL seek, paused **Δ** → `deliver_at_targets` (committed, frame-accurate PTS, `fill_kds` as needed); **paired paint**; then prefill per **playback state**
 - `Optional[PrefillStrategy]` per `FrameCache`

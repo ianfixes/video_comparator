@@ -682,3 +682,54 @@ class TestFrameCacheAvi640GoalState(unittest.TestCase):
 
         keys = [result.presentation_key for result in results]
         assert_values_non_decreasing(self, keys, label="presentation_key after prefetch")
+
+
+class TestFrameCacheBP7bStepLatticeGoalState(unittest.TestCase):
+    """BP7b goal state: ``KdsSegment`` step lattice and access plans (skipped until implementation)."""
+
+    def setUp(self) -> None:
+        from tests.real_media_avi640 import avi640_metadata, open_avi640_stack, require_avi640
+
+        require_avi640(self)
+        self.metadata, self.decoder, self.cache = open_avi640_stack()
+
+    def tearDown(self) -> None:
+        from tests.real_media_avi640 import close_stack
+
+        close_stack(self.decoder, self.cache)
+
+    def test_consecutive_kds_spans_do_not_overlap_on_avi(self) -> None:
+        from tests.real_media_avi640 import kds_segment_span_from_pictures
+
+        first = self.decoder.fill_kds(1, start_pts=self.metadata.stream_start_pts)
+        span0 = kds_segment_span_from_pictures(first)
+        self.assertTrue(self.decoder.has_more_kds())
+        second = self.decoder.fill_kds(1)
+        span1 = kds_segment_span_from_pictures(second)
+        self.assertLess(span0.max_pts, span1.min_pts)
+
+    @unittest.skip("requires-BP7b")
+    def test_step_lattice_neighbours_presentation_time_adjacent_after_stream_open(self) -> None:
+        from tests.real_media_avi640 import expected_step_lattice_neighbours, walk_forward_lattice
+
+        start = self.cache.request_committed(self.metadata.stream_start_pts)
+        self.assertEqual(start.status, FrameRequestStatus.SUCCESS)
+        results = walk_forward_lattice(self.cache, start.presentation_key, 16)
+        self.assertGreaterEqual(len(results), 16)
+        for result in results[:-1]:
+            expected_next = result.presentation_key + 1
+            self.assertEqual(result.next_presentation_pts, expected_next)
+
+    @unittest.skip("requires-BP7b")
+    def test_playhead_segment_records_plan_rap_and_lookback_n(self) -> None:
+        self.fail("KdsSegment table with plan_rap_pts and lookback_n not implemented")
+
+    @unittest.skip("requires-BP7b")
+    def test_stream_open_uses_file_start_access_plan(self) -> None:
+        result = self.cache.request_committed(self.metadata.stream_start_pts)
+        self.assertEqual(result.presentation_key, 1)
+        self.assertEqual(result.next_presentation_pts, 2)
+
+    @unittest.skip("requires-BP7b")
+    def test_access_plan_lookback_probe_closed_gop_n_is_one(self) -> None:
+        self.assertEqual(getattr(self.metadata, "keyframe_lookback_max", 1), 1)

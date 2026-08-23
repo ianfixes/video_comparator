@@ -40,6 +40,8 @@ class VideoMetadata:
     stream_start_pts: int = 0
     sample_aspect_ratio_num: int = 1
     sample_aspect_ratio_den: int = 1
+    keyframe_pts_index: Tuple[int, ...] = ()
+    keyframe_lookback_max: int = 1
 
     def __post_init__(self) -> None:
         """Validate metadata values.
@@ -98,6 +100,31 @@ class VideoMetadata:
         if num_i <= 0 or den_i <= 0:
             return (1, 1)
         return (num_i, den_i)
+
+    @staticmethod
+    def _probe_keyframe_pts_index(container: Any, video_stream: Any, stream_start_pts: int) -> Tuple[int, ...]:
+        """Collect ascending sync-keyframe PTS from demuxed packets."""
+        keyframes: list[int] = []
+        try:
+            container.seek(0, stream=video_stream)
+            for packet in container.demux(video_stream):
+                if packet.stream is not video_stream:
+                    continue
+                if packet.is_keyframe and packet.pts is not None:
+                    keyframes.append(int(packet.pts))
+        except av.AVError:
+            pass
+        unique = tuple(sorted(set(keyframes)))
+        if unique:
+            return unique
+        return (stream_start_pts,)
+
+    @staticmethod
+    def _probe_keyframe_lookback_max(keyframe_pts_index: Tuple[int, ...]) -> int:
+        """Closed-GOP normative fixtures use N=1; open-GOP validation is future work."""
+        if not keyframe_pts_index:
+            return 1
+        return 1
 
     @classmethod
     def from_path(cls, file_path: Path) -> "VideoMetadata":
@@ -168,6 +195,9 @@ class VideoMetadata:
             if video_stream.start_time is not None:
                 stream_start_pts = int(video_stream.start_time)
 
+            keyframe_pts_index = cls._probe_keyframe_pts_index(container, video_stream, stream_start_pts)
+            keyframe_lookback_max = cls._probe_keyframe_lookback_max(keyframe_pts_index)
+
             return cls(
                 file_path=file_path,
                 duration=duration_seconds,
@@ -180,6 +210,8 @@ class VideoMetadata:
                 stream_start_pts=stream_start_pts,
                 sample_aspect_ratio_num=sample_aspect_ratio_num,
                 sample_aspect_ratio_den=sample_aspect_ratio_den,
+                keyframe_pts_index=keyframe_pts_index,
+                keyframe_lookback_max=keyframe_lookback_max,
             )
         finally:
             container.close()

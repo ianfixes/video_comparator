@@ -5,10 +5,10 @@
 - **Seek-class delivery:** ``deliver_at_targets`` / ``deliver_current`` issue both streams'
   ``request_committed`` / ``request_preview`` at explicit PTS targets and **paired paint**.
 - **Frame step (PTS-first):** ``frame_step_forward`` / ``frame_step_backward`` choose video 1's
-  target from the last package's lattice neighbour, propagate **T**, derive video 2 at **T + Δ**,
+  target from the last package's **step lattice** neighbour, propagate **T**, derive video 2 at **T + Δ**,
   cancel prefetch, request both committed pictures, paint per-pane, then reconcile **T** once.
 - **Continuous playback:** ``tick(delta_time)`` advances **T** in master ticks; per-stream
-  ``request_committed`` when the target PTS crosses the cache lattice; **per-pane paint**.
+  ``request_committed`` when the target PTS crosses the playhead segment; **per-pane paint**.
 - **Prefetch:** ``Optional[PrefillStrategy]`` per cache, submitted by ``_submit_prefetch`` per
   playback state after step/seek.
 """
@@ -103,7 +103,7 @@ class PlaybackController:
         self._play_limit_timeline_seconds: Optional[float] = None
         self._play_limit_elapsed_timeline_seconds: float = 0.0
         self._play_limit_start_ticks: int = 0
-        # Last package per stream feeds the lattice-led frame step (next/prev_presentation_pts).
+        # Last package per stream feeds step-lattice-led frame step (next/prev_presentation_pts).
         self._last_result_video1: Optional[FrameResult] = None
         self._last_result_video2: Optional[FrameResult] = None
 

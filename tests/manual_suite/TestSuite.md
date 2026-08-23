@@ -14,14 +14,19 @@ Exercise navigation modes systematically and record results when behaviour diver
 | **Intent** | Where the user asked to be (**T**, **Δ**). Timeline slider and control-panel position label (**T** in seconds only — no frame ordinals on the label). |
 | **Target PTS** | Per-stream `target_pts_*` derived from intent — scheduling input to the cache. |
 | **Committed picture** | What is on screen after delivery (`presentation_key`, overlay from that package). |
-| **KDS** | Keyframe-delimited sequence: decode via `seek_to_keyframe` + `fill_kds`. |
+| **KDS** | Keyframe-delimited sequence: one keyframe → next keyframe in **decode-walk order** (`seek_to_keyframe` + `fill_kds`). Not stepping authority by itself. |
+| **Access plan** | RAP seek + prime chain (when **N > 1**) + playhead fill to cache picture **T**. |
+| **`KdsSegment`** | Metadata per `fill_kds` burst; **step lattice** neighbours from playhead segment’s presentation-time PTS list. |
+| **KDS decode-walk order** | Order pictures emerge during `fill_kds` (PTS not monotonic in walk). |
+| **Presentation-time order** | Ascending stream PTS. |
+| **Step lattice** | `prev`/`next` = presentation-time adjacent PTS within retained **`KdsSegment`** span(s). |
 | **Seeking** | Scrub (drag/release), ±10 s keyboard seek, load settle, REPL `seek-*`, paused **Δ** refresh. |
 | **`deliver_at_targets`** | `PlaybackController` path for **seeking**: explicit `(target_pts_v1, target_pts_v2)` → both cache requests → **paired paint** (one UI cycle when both results ready). |
 | **Paired paint** | Both panes update together — **only for seeking** (including scrub **release**). |
 | **Per-pane paint** | Each pane updates when **its** `FrameResult` is ready — **playback** and **frame step** (video 2 may paint between video 1 updates). |
 | **Scrub drag (preview)** | `request_preview` / `seek_to_keyframe` only — rough keyframe per stream; **paired paint**; no `fill_kds`; prefill off. |
-| **Scrub release (committed seek)** | `deliver_at_targets` (committed) — **frame-accurate** picture at slider PTS (`fill_kds` as needed; last cached PTS ≤ target), **not** keyframe-only; **paired paint**. |
-| **Lattice-led step** | `.` / `,` on video 1 use `next_presentation_pts` / `prev_presentation_pts` when known; V2 at **T + Δ**; reconcile **T** from V1 delivery. |
+| **Scrub release (committed seek)** | `deliver_at_targets` (committed) — **frame-accurate** picture at slider PTS (**access plan** on miss; last cached PTS ≤ target), **not** keyframe-only; **paired paint**. |
+| **Step-lattice-led step** | `.` / `,` on video 1 use `next_presentation_pts` / `prev_presentation_pts` from **step lattice** when known; V2 at **T + Δ**; reconcile **T** from V1 delivery. Pair A: **0 → 1 → 2** in presentation-time order (not decode-walk order). |
 | **`InfoPaneSnapshot`** | Parsed pane overlay from REPL `info` (`tests/manual_suite/info_parser.py`) — not Architecture’s delivery-bundle `PaneSnapshot`. |
 
 **Do not use “lockstep”** in new notes — it mixed “same callback” with “same frame index.” Prefer **paired paint** vs **per-pane paint** and **comparison-time alignment**.
@@ -54,7 +59,7 @@ Legacy MT IDs are kept for spreadsheets; descriptions use current terminology.
 
 | Pytest method | MT | Target |
 |---------------|-----|--------|
-| `test_after_load_first_forward_step_advances_one_frame_not_prefetch_cursor` | 00 | Load + first `.` → V1 frame 1 (not prefetch cursor jump) |
+| `test_after_load_first_forward_step_advances_one_frame_not_prefetch_cursor` | 00 | Load + first `.` → V1 **step lattice** advance **0 → 1** (presentation-time order on pair A; not decode-walk / prefetch cursor jump) |
 | `test_forward_frame_step_from_start_both_panes_time_aligned_at_checkpoints` | 01 | 30× `.` — at each `info`, V1/V2 **Time** aligned (Δ=0); **Frame** match on pair A |
 | `test_backward_frame_step_returns_to_start_after_forward_batch` | 02 | +30 then −30 `.` back to start anchor |
 | `test_seek_absolute_displays_middle_timeline_both_panes` | 03 | **Seek:** `seek-absolute 5.0` — **paired paint**, frame-accurate at ~5 s |
@@ -229,7 +234,7 @@ After `step`, `play`, `seek-*`, or `offset-*`, a one-line summary may appear, e.
 
 **Pair C / D (unlike fps):** **Time:** match at Δ=0 at checkpoints; **Frame:** may differ. Fail if V2 **Time:** drifts ahead of V1 across a `.` batch.
 
-**Normative vs bug (pair A, MT-00):** First `step 1` shows `Frame: 10` (PTS) while only one master tick advanced → **implementation defect** (cursor/prefill ahead of UI), not a spec change.
+**Normative vs bug (pair A, MT-00):** After load, stream-open shall use **Policy A** (`request_committed` from `K[0]`). First `step 1` shall advance along the **step lattice** (**0 → 1** in presentation-time order). Observing `Frame: 10` (PTS) while only one master tick advanced → **implementation defect** (prefill/decode-walk cursor ahead of UI step lattice), not a spec change.
 
 ### 1.7 REPL timed `play` performance line
 

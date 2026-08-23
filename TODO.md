@@ -18,7 +18,7 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 
 **Confidence guarantee:** If you are implementing the first open item in BP *k*, BP0…BP(*k−1*) are done and their gate tests pass.
 
-**Position model (normative):** Master **T** and sync **Δ** in integer nanosecond ticks; per-stream pictures keyed by PTS ticks; KDS decode in **L3** (`seek_to_keyframe`, `fill_kds`, `cover_pts_range`); cache APIs (`request_committed`, `request_preview`, `prefetch_ranges`, `cancel_prefetch`); delivery package with lattice `prev`/`next` PTS; **paired paint** on seek-class events; **per-pane paint** on play and frame step.
+**Position model (normative):** Master **T** and sync **Δ** in integer nanosecond ticks; per-stream pictures keyed by PTS ticks; **KDS** decode batches + **access plans** (lookback **N**) + **step lattice** on **`KdsSegment`** spans in **L3**; cache APIs (`request_committed`, `request_preview`, `prefetch_ranges`, `cancel_prefetch`); delivery package with step-lattice `prev`/`next` PTS; **paired paint** on seek-class events; **per-pane paint** on play and frame step.
 
 ---
 
@@ -28,20 +28,21 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 |----|-------|----------------|------------|--------|
 | **BP0** | Legacy purge | — | No legacy APIs in `src/` | **Complete** |
 | **BP1** | Foundation core | Foundation | `test_video_metadata.py`, `test_media_loader.py`, Phase 1–3 tests | **Complete** |
-| **BP2** | KDS decoder | L3 § Decode | `test_video_decoder.py` (all classes) | **Complete** |
-| **BP3** | Cache request service | L3 § Cache | `test_frame_cache.py`, `test_frame_result.py`, FFmpeg PNG gen | **Complete** |
+| **BP2** | KDS decoder | L3 § Decode | `test_video_decoder.py` (all classes) | **Partial** — primitives; access plans → **BP7b** |
+| **BP3** | Cache request service | L3 § Cache | `test_frame_cache.py`, `test_frame_result.py`, FFmpeg PNG gen | **Partial** — PTS service; **`KdsSegment` step lattice** → **BP7b** |
 | **BP4** | Prefill + `PtsRange` | L3 § Prefill | `test_prefill_strategy.py`, `test_presentation_ticks.py`, cache prefetch | **Complete** |
 | **BP5** | Comparison clock + scheduling | L0 + L1 | `test_timeline_ticks.py`, `test_timeline_controller.py` | **Complete** |
 | **BP6** | Delivery orchestration | L2 | `test_playback_controller.py` | **Complete** |
-| **BP7** | Lattice-led frame step | L0+L1+L2+L3 | Step unit tests; MT-00, MT-01, MT-04, MT-05 | **Unit gate complete** |
+| **BP7** | Step-lattice-led frame step | L0+L1+L2+L3 | Step unit tests; MT-00…MT-16 | **Partial** — delivery plumbing; normative lattice → **BP7b** |
+| **BP7b** | `KdsSegment` + access plans | L3 + L2 integration | `requires-BP7b` skipped tests; unskip when shipped | **Not started** |
 | **BP8** | Presentation wiring | L4 | `test_ui_controls.py`, `test_video_pane.py`, `test_application.py` | **Complete** (mock gate) |
 | **BP9** | REPL + end-to-end acceptance | L4 REPL | `test_script_repl.py`, `test_manual_suite_integration.py`, MT-PERF | **Complete** (mock gate) |
 
-**Docs (normative):** [x] Specification.md and Architecture.md aligned (pipeline L0–L4, KDS in L3, subsystem index).
+**Docs (normative):** [x] Specification.md and Architecture.md — three-layer KDS model (`KdsSegment`, access plans, step lattice); glossary in Architecture.md *Terminology: decode, access, and stepping*.
 
-**Verification (goal-state):** Unlike-fps fixtures assert **paired paint only on seek-class events**; **per-pane** `presentation_key` cadence on play/step; `prev`/`next` on every delivery package; pane overlay from package only (not CFR-at-**T**); two decoders/two caches even for the same file path.
+**Verification (goal-state):** Unlike-fps fixtures assert **paired paint only on seek-class events**; **per-pane** `presentation_key` cadence on play/step; `prev`/`next` from **playhead `KdsSegment` step lattice** (not global cache sort); pane overlay from package only; two decoders/two caches even for the same file path.
 
-**Next open work:** Optional `RUN_GUI_INTEGRATION=1` MT suite (`test_manual_suite_integration.py`); operator docs refresh (non-blocking).
+**Next open work:** **BP7b** implementation; optional `RUN_GUI_INTEGRATION=1` MT suite; unskip `requires-BP7b` tests.
 
 ---
 
@@ -118,13 +119,15 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 
 **Prerequisite:** BP1 gate passed.
 
+**Status:** **Partial** — `seek_to_keyframe` / `fill_kds` / `cover_pts_range` exist; **access plans + lookback probe** → **BP7b**.
+
 **Runtime:** L3 § Decode Engine — Arch *Keyframe-delimited sequence (KDS) decode model*.
 
 ### Implementation
 
 - [x] `seek_to_keyframe(target_pts_ticks)` — demuxer seek; decode **only** landing keyframe; demuxer at KDS start
 - [x] `fill_kds(n, start_pts=None)` — decode `n` full KDS forward; **`n`** chosen by `FrameCache` (typically `n=1`, optional `n>1`)
-- [x] `cover_pts_range(start_pts, end_pts)` — bounded inclusive PTS interval → minimal seek/fill plan
+- [x] `cover_pts_range(start_pts, end_pts)` — bounded inclusive PTS interval → access plan + fill (normative; BP7b wires to same machinery as `request_committed`)
 - [x] Selection rule: last picture with PTS ≤ target
 - [x] **Single PTS ruler per stream:** decoder uses same `stream_start_pts` / tick domain as L1 scheduling (Arch *PTS rulers*)
 - [x] Tests: keyframe-only seek inserts one picture; `fill_kds(1)` fills one KDS; range spans multiple KDS across keyframe boundaries
@@ -146,6 +149,8 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 
 **Prerequisite:** BP2 gate passed.
 
+**Status:** **Partial** — PTS request service and eviction plumbing exist; **`KdsSegment` + step lattice neighbours** → **BP7b** (current `_lattice_neighbours` = global cache sort, interim only).
+
 **Runtime:** L3 § Frame Cache — Arch *FrameCache is a PTS request service*.
 
 ### Implementation
@@ -160,12 +165,13 @@ This checklist tracks **goal-state** work from **[Specification.md](Specificatio
 - [x] **`prefetch_ranges(strategy, decoder)`** — background fill via `cover_pts_range` / `fill_kds`
 - [x] **`start_background_prefetch(strategy, decoder)`** — threaded wrapper; skips when a burst is in flight
 - [x] **`request_*` preempts** background range fill at decode boundaries (`cancel_prefetch` at start of `request_committed` / `request_preview`; tests in `test_frame_cache.py`)
-- [x] Every success sets `prev_presentation_pts` / `next_presentation_pts` from cache lattice on delivery package
+- [ ] Every success sets `prev_presentation_pts` / `next_presentation_pts` from **step lattice on playhead `KdsSegment`** (currently: global cache sort — **not goal state**)
 - [x] **`presentation_key`** on every delivery package; pane `Frame:` shows delivered PTS ticks
 - [x] **Backward navigation:** cache-only read when lattice populated; lattice miss refills via `fill_kds` (`lattice_target=True` on frame step — `test_backward_lattice_miss_refills_missing_presentation_key`)
 - [x] **Eviction:** protect keys in active ranges + playhead KDS; capacity floor ≥ **1.5×** (target **2×**) largest GOP picture count; LRU for surplus (`test_protected_presentation_keys_survive_lru_before_unprotected`, `test_capacity_floor_tracks_largest_gop`)
 - [x] **Two decoders, two caches:** separate `VideoDecoder` + `FrameCache` per pane even when both open the same file path (Spec § independent decode)
-- [x] **Integration:** `test_avi640_picture_correctness.py` — pipeline layers vs independent PyAV `container.decode` presentation-order reference (exact RGB match)
+- [x] **Integration — decode-walk raster oracle:** `test_avi640_picture_correctness.py` — pipeline vs PyAV **KDS decode-walk** reference (exact RGB at PTS)
+- [ ] **Integration — step-lattice sequence:** presentation-time 0→1→2 stepping, **T** after first step → **BP7b** (`requires-BP7b` skipped tests)
 - [x] **FrameCache errors:** `InvalidPresentationKeyError` / `CacheCapacityError` surfaced via L2 `PlaybackController._request_stream` → `ErrorHandler` (`test_cache_presentation_key_error_routes_to_error_handler`)
 - [x] **Stream anchor shim:** at `target_pts == stream_start_pts`, synthesize cache entry when first segment has no floor (`_maybe_insert_stream_anchor_shim`; committed + preview; `test_anchor_shim_synthesizes_at_stream_start_pts`, `TestTimelineStartCommittedContract`)
 
@@ -287,20 +293,20 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 
 ---
 
-## BP7 — Lattice-led frame step `(L0 + L1 + L2 + L3 integration)`
+## BP7 — Step-lattice-led frame step `(L0 + L1 + L2 + L3 integration)`
 
 **Prerequisite:** BP6 gate passed.
 
-**Status:** Unit gate complete (`TestPlaybackControllerBP7LatticeStep`, `TestApplicationBP7Step`; 305 tests in `./validate.sh`). GUI MT acceptance pending.
+**Status:** **Partial** — delivery plumbing + mock step-lattice tests done; **normative step lattice + stream-open Policy A** → **BP7b**. Headless MT acceptance pending.
 
-**Runtime:** Cross-layer — Spec *Frame stepping (PTS-first)*; Arch *Lattice-led frame step*.
+**Runtime:** Cross-layer — Spec *Frame stepping (PTS-first)*; Arch *Step-lattice-led frame step*.
 
 ### Implementation
 
-- [x] **Lattice-led step:** `.` / `,` choose V1 `target_pts` from `next_presentation_pts` / `prev_presentation_pts` when known → **propagate T** from V1 target → derive V2 at **T + Δ** → deliver → **reconcile T** once from V1 delivered `presentation_key`; update intent chrome once (headless + REPL unit tests; UI hotkeys wired in Application, L4 chrome refresh in **BP8**)
+- [x] **Step-lattice-led step (plumbing):** `.` / `,` choose V1 `target_pts` from `next_presentation_pts` / `prev_presentation_pts` when known → propagate/reconcile **T** (headless + REPL unit tests; UI hotkeys in **BP8**)
 - [x] **Frame step delivery:** per-stream `request_committed` with `lattice_target=True`; paired callback (per-pane packages)
 - [x] **Discrete mode:** no backward flash on forward step when **T** increased (`test_forward_step_monotonic_presentation_keys_and_master_t`)
-- [ ] Forward step: monotonic `presentation_key` per stream (hold allowed on sparse lattice); O(1) decode per stream when target inside filled KDS — **GUI / real-cache integration**
+- [ ] Forward step: monotonic `presentation_key` per stream on **real cache** (presentation-time 0→1→2 on pair A); O(1) decode when target inside playhead **`KdsSegment`** — **BP7b** + GUI / MT-00
 - [x] REPL `step` uses committed path (same as UI frame step) (`TestApplicationBP7Step`)
 
 **L2+L3 unit tests (happy path):**
@@ -315,17 +321,63 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 
 **Integration acceptance (step-focused):**
 
-- [ ] **MT-00 / MT-01:** Load + frame step — one forward step; pane overlays match committed packages; no prefetch-cursor jump
-- [ ] **MT-02:** Backward step batch returns to start anchor picture
-- [ ] **MT-04 / MT-05:** Forward step no backward flash; backward step from middle returns to anchor
-- [ ] **MT-09:** Step forward/backward/forward — V1 presentation continuity at checkpoints
-- [ ] **MT-16:** Second CFR sample first step advances one frame
+- [ ] **MT-00 … MT-16:** link to **BP7b** + skipped headless tests (`TestFrameCacheBP7bStepLatticeGoalState`, `TestAvi640BP7bStepLatticeGoalState`, `TestPlaybackControllerBP7bStepLatticeGoalState`)
 
 ### Gate
 
-- **Tests:** `tests/test_playback_controller.py` (frame-step goal cases); `tests/test_manual_suite_integration.py` MT-00, MT-01, MT-02, MT-04, MT-05, MT-09, MT-16 (when `RUN_GUI_INTEGRATION=1`)
-- **Skip unlock:** tests tagged `requires-BP7` become active
+- **Tests:** `tests/test_playback_controller.py` (frame-step plumbing); `requires-BP7b` skipped goal tests; `tests/test_manual_suite_integration.py` MT-00…MT-16 (when `RUN_GUI_INTEGRATION=1`)
+- **Skip unlock:** tests tagged `requires-BP7` become active; **BP7b** unskips `requires-BP7b`
 - **Command:** `./validate.sh`; scoped GUI integration as above
+
+---
+
+## BP7b — `KdsSegment`, access plans, step lattice `(L3 + integration)`
+
+**Prerequisite:** BP7 partial gate (delivery plumbing).
+
+**Status:** **Not started** (normative docs landed; skipped TDD tests in tree).
+
+**Runtime:** Arch *Access plan execution and segment lifecycle*, *`KdsSegment` and PTS span*, *Step lattice*.
+
+### Docs
+
+- [x] Glossary + three-layer model in Architecture.md and Specification.md
+- [x] Satellite docs (CONTRIBUTING, MANUAL, TestSuite.md, tests/README.md) aligned
+- [x] **BP7b-doc gate:** normative coherence grep clean in `Architecture.md` + `Specification.md` (see *Coherence verification* below) — **required before any BP7b `src/` changes**
+
+**Coherence verification (normative doc gate):**
+
+```bash
+# Must be zero in Architecture.md + Specification.md:
+rg -n 'cache lattice|presentation lattice|filled KDS|minimal KDS' Architecture.md Specification.md
+
+# Bare seek+fill without access-plan context (allowed only in preview, decoder primitives, seek-elision examples, legacy-until-BP7b notes):
+rg -n 'seek_to_keyframe.*fill_kds' Architecture.md Specification.md
+```
+
+Manual read-through: one committed seek (release), one frame step (in-segment), one stream-open, one prefill range — each traceable through Path N=1 / N>1 + step lattice without contradiction.
+
+**Phase 1 doc gaps (plan `doc_gaps_and_proof`):** [x] Problem and invariants; [x] Stream-open delivery package (pair A: key=0, next=1); [x] Play-tick rule unified; [x] L2 neighbour wording; [x] `access_plan_for` contract + seek-elision table; [x] Open-GOP fixture note. **Stop here for validation before Phase 2 (test purge).**
+
+### Implementation
+
+- [ ] Load-time **keyframe index** + **lookback probe** (`keyframe_lookback_max` on `VideoMetadata`) — normative spec: Architecture.md § *Foundation — Media Loading & Metadata* (*Keyframe index and lookback probe*)
+- [ ] `access_plan_for(T)` — RAP seek, prime chain (`role=prime`), playhead fill (`role=playhead`)
+- [ ] `KdsSegment` on each `fill_kds` burst (`plan_rap_pts`, `lookback_n`, `keyframe_index`, `role`)
+- [ ] `_step_lattice_neighbours` from playhead `KdsSegment` `pts_in_presentation_time_order` (and next retained segment at boundary)
+- [ ] Retention: playhead segment full `pts_in_presentation_time_order` intact for stepping
+- [ ] Stream-open **Policy A:** committed open from first keyframe / `K[0]`
+
+### Tests
+
+- [x] Skipped `requires-BP7b` goal-state tests added (step sequence, Policy A, segment metadata)
+- [ ] **Open-GOP fixture:** add normative open-GOP sample to `tests/sample_data/` for prime-chain tests; until then `test_open_gop_access_plan_fills_prime_chain_before_playhead` stays skipped (see Architecture.md § *Foundation — Media Loading & Metadata*)
+- [ ] Unskip `requires-BP7b` when segment lattice ships; then MT-00…MT-16
+
+### Gate
+
+- **Tests:** all `requires-BP7b` tests pass; `./validate.sh` green
+- **Command:** `./validate.sh`; `RUN_GUI_INTEGRATION=1` for MT suite
 
 ---
 
@@ -524,7 +576,7 @@ Spec § *Playback position*; effective range; PTS mapping from (**T**, **Δ**).
 - **Checkbox rule:** `[x]` means the current tree matches the bullet as written. Interim behaviour must say **(interim)** in the bullet.
 - **Normative sources only:** Spec + Arch drive checkboxes; operator markdown is BP9 downstream refresh.
 - **Play-direction affordance (Spec §5):** Disabling the inactive-direction play button while **PLAYING** satisfies “de-emphasize”.
-- **Integration hygiene (non-blocking):** Rename reference-frame bisect dirs (`L1_decoder_pts` → `bisect_decoder`, etc.) per Arch *Reference-frame bisect labels*.
+- **Integration hygiene (non-blocking):** Rename reference-frame bisect dirs to `bisect_*` names per Architecture *Reference-frame bisect (debug PNG dumps)*.
 
 ---
 
@@ -556,12 +608,12 @@ Each module: unit tests for public API and error paths; mock wxPython/PyAV per p
 | `tests/test_video_metadata.py`, `tests/test_media_loader.py` | BP1 | Metadata and load |
 | `tests/test_scaling_calculator.py`, `tests/test_settings.py`, `tests/test_settings_manager.py` | BP1 | Utilities |
 | `tests/test_error_handler.py`, `tests/test_error_dialog.py` | BP1 | Errors |
-| `tests/test_video_decoder.py` | BP2 | KDS decoder **active** |
-| `tests/test_frame_cache.py` | BP3 | KDS cache **active** |
-| `tests/test_avi640_picture_correctness.py` | BP3+ | PyAV presentation-order picture correctness |
+| `tests/test_video_decoder.py` | BP2 partial | KDS primitives **active**; access-plan tests → BP7b |
+| `tests/test_frame_cache.py` | BP3 partial | PTS service **active**; `TestFrameCacheBP7bStepLatticeGoalState` skipped |
+| `tests/test_avi640_picture_correctness.py` | BP3+ partial | Decode-walk raster oracle **active**; step sequence → BP7b |
 | `tests/test_prefill_strategy.py`, `tests/test_presentation_ticks.py` | BP4 | Prefill + `PtsRange` **active** |
 | `tests/test_timeline_ticks.py`, `tests/test_timeline_controller.py` | BP5 | Clock + scheduling |
-| `tests/test_playback_controller.py` | BP6–BP7 | Delivery **active** (BP7 adds step goal cases) |
+| `tests/test_playback_controller.py` | BP6–BP7 partial | Delivery **active**; `TestPlaybackControllerBP7bStepLatticeGoalState` skipped |
 | `tests/test_video_pane.py`, `tests/test_application.py`, `tests/test_ui_controls.py` | BP8 | Presentation |
 | `tests/test_layout_manager.py`, `tests/test_main_frame.py`, `tests/test_shortcut_manager.py` | BP8 | Shell widgets |
 | `tests/test_script_repl.py`, `tests/test_play_perf.py`, `tests/test_manual_suite_repl_io.py` | BP9 | REPL |

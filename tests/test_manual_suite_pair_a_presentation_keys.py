@@ -1,4 +1,8 @@
-"""Headless PTS goldens for manual-suite ``VideoExpectation.frame`` (overlay = presentation_key)."""
+"""Headless PTS goldens for manual-suite ``VideoExpectation.frame`` (overlay = presentation_key).
+
+Goldens encode **step-lattice / presentation-time** targets per TestSuite.md pair A (0→1→30),
+not KDS decode-walk order.
+"""
 
 from __future__ import annotations
 

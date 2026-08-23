@@ -1235,3 +1235,42 @@ class TestPlaybackControllerAvi640LatticeStepGoalState(unittest.TestCase):
             110,
             msg="stream-open presentation_key should be anchor PTS, not a high prefetch key",
         )
+
+
+class TestPlaybackControllerBP7bStepLatticeGoalState(unittest.TestCase):
+    """BP7b goal state: step lattice on real stacks (skipped until implementation)."""
+
+    def setUp(self) -> None:
+        from tests.real_media_avi640 import avi640_metadata, require_avi640
+
+        require_avi640(self)
+        self.metadata = avi640_metadata()
+        self.timeline_controller = TimelineController(self.metadata, self.metadata)
+        self.decoder_video1 = VideoDecoder(self.metadata)
+        self.decoder_video2 = VideoDecoder(self.metadata)
+        self.frame_cache_video1 = FrameCache(max_memory_mb=100)
+        self.frame_cache_video2 = FrameCache(max_memory_mb=100)
+        self.error_handler = MagicMock(spec=ErrorHandler)
+        self.callbacks: list[tuple[FrameResult, FrameResult]] = []
+        self.controller = PlaybackController(
+            self.timeline_controller,
+            self.decoder_video1,
+            self.decoder_video2,
+            self.frame_cache_video1,
+            self.frame_cache_video2,
+            self.error_handler,
+            frame_callback=lambda r1, r2, *_: self.callbacks.append((r1, r2)),
+        )
+
+    def tearDown(self) -> None:
+        from tests.real_media_avi640 import close_stack
+
+        close_stack(self.decoder_video1, self.frame_cache_video1)
+        close_stack(self.decoder_video2, self.frame_cache_video2)
+
+    @unittest.skip("requires-BP7b")
+    def test_first_forward_step_presentation_key_is_one_on_pair_a(self) -> None:
+        self.controller.deliver_current()
+        self.controller.frame_step_forward()
+        r1, _ = self.callbacks[-1]
+        self.assertEqual(r1.presentation_key, 1)

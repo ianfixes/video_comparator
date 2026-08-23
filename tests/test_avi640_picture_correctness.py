@@ -1,7 +1,8 @@
 """Picture-correctness goal-state tests for ``file_example_AVI_640_800kB.avi``.
 
 These tests validate **bitmap identity** and **overlay semantics** against an independent
-PyAV ``container.decode`` presentation-order reference — not merely monotonic integers.
+PyAV ``container.decode`` **KDS decode-walk** reference — not merely monotonic integers.
+Step-lattice sequence tests are **BP7b** (`requires-BP7b`).
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ from video_comparator.sync.timeline_controller import TimelineController
 
 
 class _Avi640PictureFixture(unittest.TestCase):
-    """Common AVI sample + PyAV presentation-order reference."""
+    """Common AVI sample + PyAV KDS decode-walk reference."""
 
     metadata: VideoMetadata
     reference_frames: List[np.ndarray]
@@ -453,3 +454,38 @@ class TestAvi640ApplicationPictureCorrectness(_Avi640PictureFixture):
         for prev_index in range(1, len(keys)):
             if keys[prev_index] > keys[prev_index - 1]:
                 self.assertNotEqual(signatures[prev_index], signatures[prev_index - 1])
+
+
+class TestAvi640BP7bStepLatticeGoalState(_Avi640PictureFixture):
+    """BP7b: step-lattice sequence and stream-open Policy A (skipped until implementation)."""
+
+    @unittest.skip("requires-BP7b")
+    def test_first_forward_step_pts_one_and_T_one_frame_period(self) -> None:
+        from video_comparator.sync.presentation_ticks import nominal_frame_period_pts_ticks
+
+        metadata, decoder, cache = open_avi640_stack()
+        try:
+            timeline = TimelineController(metadata, metadata)
+            controller = PlaybackController(
+                timeline,
+                decoder,
+                decoder,
+                cache,
+                cache,
+                MagicMock(spec=ErrorHandler),
+            )
+            controller.deliver_current()
+            period = nominal_frame_period_pts_ticks(metadata)
+            t_before = timeline.get_master_position_ticks()
+            controller.frame_step_forward()
+            t_after = timeline.get_master_position_ticks()
+            self.assertLessEqual(abs(t_after - t_before - period), period)
+            r1 = controller._last_result_video1
+            assert r1 is not None
+            self.assertEqual(r1.presentation_key, 1)
+        finally:
+            close_stack(decoder, cache)
+
+    @unittest.skip("requires-BP7b")
+    def test_open_gop_access_plan_fills_prime_chain_before_playhead(self) -> None:
+        self.skipTest("no open-GOP normative sample in tests/sample_data/")

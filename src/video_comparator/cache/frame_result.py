@@ -11,7 +11,7 @@ class FrameResult:
     """
     Delivery package returned by FrameCache for one PTS frame request (per stream).
 
-    Pixels and overlay/lattice metadata always describe the **same** delivered picture so the UI
+    Pixels and overlay/step-lattice metadata always describe the **same** delivered picture so the UI
     never mixes intent with what is on screen.
 
     Attributes:
@@ -20,8 +20,8 @@ class FrameResult:
         error (Optional[Exception]): Exception object providing error details for error statuses, None if not applicable.
         presentation_key (int): Stream PTS ticks of the delivered picture (or synthetic key when PTS is unavailable).
         resolved_presentation_time_seconds (Optional[float]): Anchor-relative presentation time of the delivered picture.
-        prev_presentation_pts (Optional[int]): Greatest cached PTS strictly less than ``presentation_key`` (cache lattice), or None.
-        next_presentation_pts (Optional[int]): Least cached PTS strictly greater than ``presentation_key`` (cache lattice), or None.
+        prev_presentation_pts (Optional[int]): Greatest PTS strictly less than ``presentation_key`` in the **step lattice** (playhead ``KdsSegment``), or None.
+        next_presentation_pts (Optional[int]): Least PTS strictly greater than ``presentation_key`` in the **step lattice**, or None.
     """
 
     frame: Optional[np.ndarray]
